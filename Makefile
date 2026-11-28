@@ -18,7 +18,12 @@ else
     SYSROOT_FLAGS :=
     SHLIB_EXT     := so
     SHLIB_LDFLAGS := -shared -fPIC
-    STENCIL_FLAGS := -O3 -fPIC -fno-stack-protector -fno-plt $(PG_CPPFLAGS)
+    # NOTE: no -fno-plt here! With -fno-plt, clang emits indirect `jmp *sym@GOTPCREL(%rip)`
+    # (ff 25 / R_X86_64_GOTPCRELX) for the __cp_next/__cp_jump branch holes, which the
+    # extractor would mispatch as rel32 (relative) -> CPU jumps to a garbage absolute
+    # address -> SIGSEGV. Default PLT32 relocs yield direct `E9 rel32` jumps, which is
+    # exactly what PATCH_X86_REL32 expects. (The macOS branch can keep its flags.)
+    STENCIL_FLAGS := -O3 -fPIC -fno-stack-protector $(PG_CPPFLAGS)
 endif
 
 CFLAGS := -O2 -Wall -Wextra -Wno-unused-parameter -fPIC $(SYSROOT_FLAGS) $(PG_CPPFLAGS) -I$(INCLUDEDIR_SERVER) -Isrc -Ibuild

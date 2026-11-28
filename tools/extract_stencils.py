@@ -189,15 +189,16 @@ def extract_linux_elf(obj_path):
             syms.append((int(m.group(1), 16), m.group(2)))
     syms.sort(key=lambda x: x[0])
 
-    # Extract raw .text section bytes via objcopy / readelf or objdump -s -j .text
-    od_s = subprocess.check_output(["objdump", "-s", "-j", ".text", obj_path], text=True)
-    text_bytes = bytearray()
-    for line in od_s.splitlines():
-        m = re.match(r"^\s*([0-9a-fA-F]+)\s+((?:[0-9a-fA-F]{8}\s+)+)", line)
-        if not m:
-            continue
-        for grp in m.group(2).split():
-            text_bytes.extend(bytes.fromhex(grp))
+    # Extract raw .text section bytes. objcopy -O binary dumps the section
+    # contents verbatim (no text parsing). The previous objdump -s text parser
+    # silently dropped the final partial hex group of the LAST objdump -s line,
+    # truncating the last stencil's bytes (-> cut-off trailing jmp instruction,
+    # whose rel32 patch then clobbered the next stencil at runtime -> SIGSEGV).
+    od_s = subprocess.check_output(
+        ["objcopy", "-O", "binary", "--only-section=.text", obj_path, "/dev/stdout"],
+        stderr=subprocess.DEVNULL,
+    )
+    text_bytes = bytearray(od_s)
 
     od_r = subprocess.check_output(["objdump", "-r", obj_path], text=True)
     relocs = {}
@@ -249,6 +250,16 @@ def extract_linux_elf(obj_path):
             for ra, (rtype, rsym) in relocs.items():
                 if start_addr <= ra < start_addr + len(code):
                     if rsym in JUMP_SYMS:
+                        # Direct-branch relocs only: E9 (jmp) / E8 (call) with PLT32/PC32.
+                        # R_X86_64_GOTPCRELX etc. means `jmp *GOT(%rip)` (indirect via a
+                        # GOT slot) — the rel32 patch would then be interpreted as an
+                        # ABSOLUTE address -> non-canonical jump -> SIGSEGV at runtime.
+                        if rtype not in ("R_X86_64_PLT32", "R_X86_64_PC32"):
+                            raise RuntimeError(
+                                f"Unsupported branch reloc {rtype} -> {rsym} in {name} at {ra:#x}. "
+                                f"Compile stencils WITHOUT -fno-plt so branch holes use direct "
+                                f"`jmp/call rel32` (E9/E8 + R_X86_64_PLT32)."
+                            )
                         patches.append(("PATCH_X86_REL32", ra - start_addr, JUMP_SYMS[rsym], 0))
                     else:
                         raise RuntimeError(f"Unexpected reloc {rtype} -> {rsym} in {name}")
