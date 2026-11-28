@@ -1,0 +1,7 @@
+build/
+*.dylib
+*.so
+*.o
+__pycache__/
+*.pyc
+.DS_Store
