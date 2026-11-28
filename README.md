@@ -77,6 +77,12 @@ Query time (per ExprState, ~1–5 µs):
 | `tests/run_pg_tests.py` | 29 live PostgreSQL 18.7 differential tests (`jit=off` vs `pg_cpjit`) + `ereport` unwinding + `EXPLAIN (ANALYZE)` |
 | `bench/bench_pg_cpjit.py` | Interleaved TPC-H Q1/Q6, wide deform, dynamic OLTP, and `pgbench -S` benchmarks |
 
+### Documentation
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Deep dive into the PostgreSQL `jit_provider` ABI, two-pass patching, W^X slab recycling, `ereport` unwinding, and Tier 2 dataflow design.
+- [`docs/STENCILS.md`](docs/STENCILS.md) — Stencil inventory (83 stencils), sentinel hole barrier, extraction integrity checks, and guide to adding new stencils.
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — Benchmark setup, full PostgreSQL 18.7 numbers, and honest ceiling analysis.
+
 ---
 
 ## Build, Install & Usage
