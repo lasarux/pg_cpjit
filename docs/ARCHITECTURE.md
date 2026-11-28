@@ -118,3 +118,25 @@ The Tier 2 **Dataflow Backend** (`src/dataflow.c`, ARM64) applies four hardware-
    - **Phase 2 (Compute)**: Evaluates the CSE wire DAG and computes every aggregate's new state (`COUNT`, `SUM(int4)`, `SUM(float8)`, and exact Youngs-Cramer `{N, Sx, Sxx}` for `AVG`/`STDDEV`/`VARIANCE`) purely in registers, checking all signed overflows and `!isfinite` before touching memory.
    - **Phase 3 (Commit)**: Atomically writes all updated `pergroup` states and returns `0`.
    - Because `x0, x1, x2` (`state, econtext, isNull`) are never clobbered on the fast path and no mutations occur before Phase 3, **any** edge case (NULLs, first row of group, virtual/minimal slots, NaN, overflow) executes a 1-instruction atomic tail-jump to the Tier 1 Copy-and-Patch fallback with zero partial state corruption!
+
+---
+
+## 6. Tier 3 Architecture: Page-Batch `CustomScan` + ARM64 NEON SIMD (`src/batch_scan.c`)
+
+Even with optimal expression codegen, PostgreSQL's `jit_provider` hook executes inside the tuple-at-a-time Volcano executor (`heap_getnextslot` + `ExecScan` + `HashAgg` per row), capping single-core speedups around ~2–3× (~18 ns/row on TPC-H Q6).
+
+**Tier 3 (`CpBatchAgg`)** breaks past that ceiling as a pure extension (zero PostgreSQL fork):
+
+1. **Planner Hook (`create_upper_paths_hook` at `UPPERREL_GROUP_AGG`)**:
+   - Registered in `_PG_init()` (via `shared_preload_libraries = 'pg_cpjit'` or `LOAD 'pg_cpjit'`), controlled at runtime by GUC `pg_cpjit.batch_scan` (`on`/`off`).
+   - Matches single-table plain heap scans (`relkind == RELKIND_RELATION`, `relam == HEAP_TABLE_AM_OID`, no RLS, no `HAVING`/grouping sets/SRFs) with supported `WHERE` predicates, bare-`Var` `GROUP BY` keys (0–4 cols), and `COUNT`/`SUM(int4/float8)`/`AVG(float8)`/`MIN`/`MAX` aggregates.
+   - Extracts bare `Var`s and `Aggref`s via `pull_var_clause()` into `custom_scan_tlist`, letting PostgreSQL's `setrefs.c` wire `ORDER BY`, `LIMIT`, and outer expressions (e.g., `round(sum(...)::numeric, 4)`) automatically.
+2. **Page-at-a-Time MVCC-Safe Heap Scanning**:
+   - Reads 8 KB heap pages sequentially via `ReadBufferExtended(..., BAS_BULKREAD)` + `LockBuffer(buf, BUFFER_LOCK_SHARE)`.
+   - Uses `PageIsAllVisible(page)` on clean MVCC pages (`snapshot_type == SNAPSHOT_MVCC && !takenDuringRecovery`) to skip per-tuple visibility checks, and falls back to exact `HeapTupleSatisfiesVisibility(&loctup, snapshot, buf)` on every dirty/unvacuumed page.
+   - Collects up to `MaxHeapTuplesPerPage` visible `!HEAP_HASNULL` raw tuple pointers into an L1-resident batch (`ptrs[0..nbatch-1]`), routing any individual `HEAP_HASNULL` or short tuple to exact `heap_deform_tuple()` scalar evaluation.
+   - Releases each buffer lock and calls `CHECK_FOR_INTERRUPTS()` at every page boundary.
+3. **Columnar-per-Page ARM64 NEON SIMD Execution**:
+   - **Selection-vector filtering**: Orders cheap direct-column NEON predicates (`int32x4_t` unsigned range/compare, `float64x2_t` range/compare with 4-row all-zero fast skip) ahead of compound DAG predicates. Each compound predicate evaluates only its reachable dependency bitmask (`dep_mask`) over surviving `sel[]` rows.
+   - **Vectorized CSE DAG + exact traps**: Evaluates shared aggregate subexpressions (e.g., `l_extendedprice * (1.0 - l_discount)`) into L1-resident 2 KB stack vectors using ARM64 NEON (`vaddl_s32`/`vsubl_s32`/`vmull_s32` with SIMD `[INT32_MIN, INT32_MAX]` overflow checks; `vaddq_f64`/`vsubq_f64`/`vmulq_f64`/`vdivq_f64` with SIMD `Inf`/`NaN`/`div0`/underflow checks matching exact PG `ereport` errors).
+   - **Aggregation**: Plain aggregates use horizontal NEON reductions (`vaddw_s32`, `vaddq_f64`, `cnt += nsel`); grouped aggregates scatter into a compact L1-resident open-addressed hash table (`CbGroupEntry`).

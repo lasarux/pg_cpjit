@@ -11,9 +11,17 @@
 #include "nodes/execnodes.h"
 #include "utils/memutils.h"
 
+#include "batch_scan.h"
 #include "patcher.h"
 
 PG_MODULE_MAGIC;
+
+/* Standard extension init (runs via shared_preload_libraries = 'pg_cpjit' or LOAD 'pg_cpjit') */
+PGDLLEXPORT void
+_PG_init(void)
+{
+    cpjit_batch_scan_init();
+}
 
 /* Track active contexts so reset_after_error can release leaked slabs cleanly */
 static CpJitContext *active_contexts = NULL;

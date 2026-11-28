@@ -88,6 +88,7 @@ class TempPGCluster:
                 f"\nlisten_addresses = '127.0.0.1'\n"
                 f"port = {self.port}\n"
                 f"unix_socket_directories = '{self.tmpdir}'\n"
+                f"shared_preload_libraries = '{self.jit_provider}'\n"
                 f"jit = on\n"
                 f"jit_provider = '{self.jit_provider}'\n"
                 f"jit_above_cost = 0\n"
@@ -315,18 +316,60 @@ def main():
 
         pg.psql(SETUP_SQL)
 
-        # 1. Differential SQL tests
+        # 1. Differential SQL tests (Interp vs Tier 1+2 vs Tier 3 Page-Batch NEON)
         for name, sql in DIFF_TESTS:
-            _, ref_out, _ = pg.psql(f"SET jit = off; {sql};")
-            _, jit_out, _ = pg.psql(f"SET jit = on; SET jit_above_cost = 0; {sql};")
-            if ref_out == jit_out:
-                print(f"  [PASS] {name}")
+            _, ref_out, _ = pg.psql(f"SET jit = off; SET pg_cpjit.batch_scan = off; {sql};")
+            _, jit_out, _ = pg.psql(f"SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = off; {sql};")
+            _, bch_out, _ = pg.psql(f"SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = on; {sql};")
+            if ref_out == jit_out and ref_out == bch_out:
+                print(f"  [PASS] {name} (Tier1+2 & Tier3)")
                 passed += 1
             else:
                 print(f"  [FAIL] {name}")
-                print(f"    REF:\n{ref_out[:400]}")
-                print(f"    JIT:\n{jit_out[:400]}")
+                if ref_out != jit_out:
+                    print(f"    REF:\n{ref_out[:300]}\n    T1+2:\n{jit_out[:300]}")
+                if ref_out != bch_out:
+                    print(f"    REF:\n{ref_out[:300]}\n    TIER3:\n{bch_out[:300]}")
                 failed += 1
+
+        # 1b. Tier 3 MVCC dirty-page visibility test (uncommitted INSERT/UPDATE/DELETE + ROLLBACK)
+        mvcc_q = "SELECT count(*), sum(a), round(sum(d)::numeric, 4) FROM t_fixed WHERE id <= 50;"
+        mvcc_script_ref = (
+            "SET jit = off; SET pg_cpjit.batch_scan = off; "
+            "BEGIN; "
+            "DELETE FROM t_fixed WHERE id <= 10; "
+            "UPDATE t_fixed SET a = a + 1000 WHERE id BETWEEN 11 AND 20; "
+            "INSERT INTO t_fixed VALUES (0, 777, 1, 1, 12.5, 1.0, DATE '1994-05-01', TIMESTAMP '2024-01-01', true, 1); "
+            f"{mvcc_q} "
+            "ROLLBACK;"
+        )
+        mvcc_script_t3 = mvcc_script_ref.replace("SET jit = off; SET pg_cpjit.batch_scan = off;",
+                                                 "SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = on;")
+        _, mvcc_ref, _ = pg.psql(mvcc_script_ref)
+        _, mvcc_t3, _ = pg.psql(mvcc_script_t3)
+        if mvcc_ref == mvcc_t3:
+            print(f"  [PASS] tier3_mvcc_dirty_pages ({mvcc_t3.strip()})")
+            passed += 1
+        else:
+            print(f"  [FAIL] tier3_mvcc_dirty_pages\n    REF: {mvcc_ref}\n    T3:  {mvcc_t3}")
+            failed += 1
+
+        # 1c. Tier 3 EXPLAIN (ANALYZE) verification on VACUUMed all-visible pages
+        pg.psql("VACUUM t_fixed;")
+        _, bch_exp, _ = pg.psql(
+            "SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = on; "
+            "EXPLAIN (ANALYZE) SELECT grp, count(*), sum(a), round(avg(d)::numeric, 4) "
+            "FROM t_fixed WHERE dt >= DATE '1994-01-01' AND dt < DATE '1996-01-01' GROUP BY grp ORDER BY grp;"
+        )
+        if "CpBatchAgg" in bch_exp and "Page-Batch NEON SIMD" in bch_exp:
+            print("  [PASS] explain_tier3_batch_neon")
+            passed += 1
+            print("\n--- Tier 3 EXPLAIN (ANALYZE) output ---")
+            print(bch_exp.strip())
+            print()
+        else:
+            print(f"  [FAIL] explain_tier3_batch_neon:\n{bch_exp}")
+            failed += 1
 
         # 2. Prepared statement test (ParamExtern)
         prep_sql = (
@@ -334,8 +377,8 @@ def main():
             "SELECT count(*), sum(a) FROM t_fixed WHERE a > $1 AND d < $2; "
             "EXECUTE q_prep(50, 20.0); EXECUTE q_prep(-200, 50.0);"
         )
-        _, ref_p, _ = pg.psql(f"SET jit = off; {prep_sql}")
-        _, jit_p, _ = pg.psql(f"SET jit = on; SET jit_above_cost = 0; {prep_sql}")
+        _, ref_p, _ = pg.psql(f"SET jit = off; SET pg_cpjit.batch_scan = off; {prep_sql}")
+        _, jit_p, _ = pg.psql(f"SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = off; {prep_sql}")
         if ref_p == jit_p:
             print("  [PASS] prepared_param_extern")
             passed += 1
@@ -345,8 +388,8 @@ def main():
 
         # 3. Exact error / ereport / siglongjmp unwinding tests
         for name, sql, expected_substr in ERROR_TESTS:
-            rc_ref, _, err_ref = pg.psql(f"SET jit = off; {sql};", expect_error=True)
-            rc_jit, _, err_jit = pg.psql(f"SET jit = on; SET jit_above_cost = 0; {sql};", expect_error=True)
+            rc_ref, _, err_ref = pg.psql(f"SET jit = off; SET pg_cpjit.batch_scan = off; {sql};", expect_error=True)
+            rc_jit, _, err_jit = pg.psql(f"SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = off; {sql};", expect_error=True)
             if rc_ref != 0 and rc_jit != 0 and expected_substr in err_jit.lower():
                 print(f"  [PASS] err:{name} -> {expected_substr!r}")
                 passed += 1
@@ -356,9 +399,21 @@ def main():
                 print(f"    JIT ERR: {err_jit.strip()}")
                 failed += 1
 
-        # 4. Post-error backend health & EXPLAIN (ANALYZE) JIT telemetry verification
+        # 3b. Tier 3 exact overflow trap in batch aggregate
+        rc_bovf, _, err_bovf = pg.psql(
+            "SET pg_cpjit.batch_scan = on; SELECT sum(a * 100000000) FROM t_fixed WHERE a > 50;",
+            expect_error=True,
+        )
+        if rc_bovf != 0 and "integer out of range" in err_bovf.lower():
+            print("  [PASS] err:tier3_neon_int4_overflow -> 'integer out of range'")
+            passed += 1
+        else:
+            print(f"  [FAIL] err:tier3_neon_int4_overflow: rc={rc_bovf} err={err_bovf}")
+            failed += 1
+
+        # 4. Post-error backend health & EXPLAIN (ANALYZE) JIT telemetry verification (Tier 1+2)
         _, explain_out, _ = pg.psql(
-            "SET jit = on; SET jit_above_cost = 0; "
+            "SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = off; "
             "EXPLAIN (ANALYZE) SELECT count(*), sum(a), sum(d * e) "
             "FROM t_fixed WHERE dt >= DATE '1994-03-01' AND a > 0 AND d < 30.0;"
         )

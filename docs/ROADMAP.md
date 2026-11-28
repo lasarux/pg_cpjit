@@ -7,20 +7,14 @@
   - **1.23×–1.36×** on 1M-row TPC-H Q1/Q6 at **1–5 µs** compile time; zero OLTP regression at `jit_above_cost = 0`.
 - **Tier 2 — FPGA-Inspired ARM64 Dataflow Compiler** (`7beaa9c`):
   - Wire-routed DAG + hash-consing CSE + live-range register recycling, PC-relative literal pools, on-demand raw `HeapTupleHeader` slicing, branchless `FCCMP`/unsigned-range predicate fusion, and 3-phase transactional leaf `COUNT`/`SUM`/`AVG` (Youngs-Cramer) aggregate updates with 1-instruction atomic fallback to Tier 1.
-  - **1.53×–2.85×** on 1M-row TPC-H Q1/Q6/Heavy/Wide at **9–13 µs** compile time; **99.4% `pgbench -S` parity**.
-
-## In Progress — Tier 3: Page-Batch `CustomScan` + ARM64 NEON SIMD
-
-PostgreSQL's `jit_provider` ABI still executes inside the tuple-at-a-time Volcano executor (`heap_getnextslot` + `ExecScan` + `HashAgg` per row), imposing a ~2–3× ceiling (~18 ns/row on TPC-H Q6).
-
-**Tier 3** breaks past that ceiling **without forking PostgreSQL**, using PostgreSQL's extensible `create_upper_paths_hook` + `CustomScan` API:
-- **Page-at-a-time Heap Scanning**: Pins one 8 KB buffer at a time (`ReadBuffer` + `LockBuffer(SHARE)`), uses `PageIsAllVisible(page)` on clean MVCC pages (and `HeapTupleSatisfiesVisibility()` per tuple on dirty pages) to scan ~80–120 tuples in a single tight L1-resident batch.
-- **Compiled ARM64 NEON / Vectorized Filter + Aggregate Kernels**: Evaluates filter predicates and aggregates (`COUNT`, `SUM(int4/float8)`, `AVG(float8)`, `GROUP BY` small integer keys) directly over raw page tuples in one fused pass — emitting only the final summary rows back to PostgreSQL.
-- **Clean A/B GUC**: `pg_cpjit.batch_scan = on/off` (loaded via `shared_preload_libraries = 'pg_cpjit'` or `LOAD 'pg_cpjit'`).
-- **Target**: **5×–15×** over PostgreSQL 18.7 interpreter on 1M-row analytics while maintaining 100% MVCC visibility, exact `ereport` overflow semantics, and zero LLVM dependency.
+  - **1.54×–2.83×** on 1M-row TPC-H Q1/Q6/Heavy/Wide at **9–13 µs** compile time.
+- **Tier 3 — Page-Batch `CustomScan` + ARM64 NEON SIMD (`CpBatchAgg`)**:
+  - Hooks `create_upper_paths_hook` (`UPPERREL_GROUP_AGG`), scans 8 KB heap pages under one `BUFFER_LOCK_SHARE` using `PageIsAllVisible(page)` (with exact `HeapTupleSatisfiesVisibility` on dirty pages), and runs columnar-per-page ARM64 NEON SIMD filters (with per-predicate `dep_mask` + cheap-predicate ordering), CSE vector DAGs, horizontal NEON reductions, and L1-resident hash aggregation — toggleable via `pg_cpjit.batch_scan`.
+  - **6.05×–11.92×** on 1M-row analytics (**4.73 ms** TPC-H Q6, **20.36 ms** TPC-H Q1, **9.81 ms** Wide 13-col Agg, **13.59 ms** Heavy Expr), **34/34** live differential + MVCC tests passing, **127 KB** zero-LLVM binary.
 
 ## Future
 
-- **x86-64 Tier 2 & Tier 3 Backend (AVX2)** + Linux PG 16/17/18 CI matrix + head-to-head crossover benchmarks against real `llvmjit`.
-- **Nullable Bitmap & `NUMERIC` Fast Paths**: Inline `t_bits[]` null checks and exact scaled `int64` `NUMERIC` arithmetic.
-- **PG `ResourceOwner` Integration & PGXS Packaging**.
+- **x86-64 Tier 2 Dataflow + Tier 3 AVX2 SIMD Backend** + Linux PG 16/17/18 CI matrix + head-to-head crossover benchmarks against PostgreSQL's `llvmjit`.
+- **Parallel Worker Support for `CpBatchAgg`** (`EstimateDSMCustomScan` / parallel block-range scanning) to scale linearly across all CPU cores (10M+ rows in single-digit milliseconds).
+- **Nullable Bitmap Fast Paths & Scaled `int64` `NUMERIC` Arithmetic** (official TPC-H `DECIMAL` schema support).
+- **PG `ResourceOwner` Integration & PGXS Extension Packaging (`pg_cpjit.control`)**.

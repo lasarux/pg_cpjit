@@ -65,6 +65,7 @@ class BenchCluster:
                 f"unix_socket_directories = '{self.tmpdir}'\n"
                 f"shared_buffers = '512MB'\n"
                 f"work_mem = '64MB'\n"
+                f"shared_preload_libraries = 'pg_cpjit'\n"
                 f"jit = on\n"
                 f"jit_provider = 'pg_cpjit'\n"
                 f"jit_above_cost = 0\n"
@@ -222,30 +223,33 @@ def main():
 
         # Interleaved analytical benchmarks in ONE warm backend session (1 warmup + 7 measured each)
         print("Running interleaved analytical benchmarks (median of 7 runs per mode)...")
-        print(f"{'Query':<34s} {'Interp (ms)':>11s} {'cpjit (ms)':>11s} {'Speedup':>9s} {'JIT (us)':>10s} {'Funcs':>6s}")
-        print("-" * 85)
+        print(f"{'Query':<32s} {'Interp':>9s} {'Tier2 JIT':>10s} {'T2 Spd':>7s} {'Tier3 NEON':>11s} {'T3 Spd':>8s} {'T2 JIT':>8s}")
+        print("-" * 92)
 
         for name, sql in ANALYTIC_QUERIES:
-            # Build interleaved script in a single connection so shared_buffers & dlopen are warm
             parts = []
             # 1 warmup each
-            parts.append(f"SET jit = off; EXPLAIN (ANALYZE) {sql};")
-            parts.append(f"SET jit = on; SET jit_above_cost = 0; EXPLAIN (ANALYZE) {sql};")
+            parts.append(f"SET jit = off; SET pg_cpjit.batch_scan = off; EXPLAIN (ANALYZE) {sql};")
+            parts.append(f"SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = off; EXPLAIN (ANALYZE) {sql};")
+            parts.append(f"SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = on; EXPLAIN (ANALYZE) {sql};")
             for _ in range(7):
-                parts.append(f"SET jit = off; EXPLAIN (ANALYZE) {sql};")
-                parts.append(f"SET jit = on; SET jit_above_cost = 0; EXPLAIN (ANALYZE) {sql};")
+                parts.append(f"SET jit = off; SET pg_cpjit.batch_scan = off; EXPLAIN (ANALYZE) {sql};")
+                parts.append(f"SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = off; EXPLAIN (ANALYZE) {sql};")
+                parts.append(f"SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = on; EXPLAIN (ANALYZE) {sql};")
             out = pg.psql_script("\n".join(parts))
             execs, jits, fns = parse_explain(out)
-            # First 2 are warmups; remaining 14 alternate: even=interp, odd=cpjit
-            interp_runs = execs[2::2]
-            jit_runs = execs[3::2]
+            # First 3 are warmups; remaining 21 cycle: 0=interp, 1=tier2, 2=tier3
+            interp_runs = execs[3::3]
+            t2_runs = execs[4::3]
+            t3_runs = execs[5::3]
             jit_compile_us = [j * 1000.0 for j in jits[1:]]
             med_interp = statistics.median(interp_runs)
-            med_jit = statistics.median(jit_runs)
+            med_t2 = statistics.median(t2_runs)
+            med_t3 = statistics.median(t3_runs)
             med_comp_us = statistics.median(jit_compile_us) if jit_compile_us else 0.0
-            nfn = fns[-1] if fns else 0
-            speedup = med_interp / med_jit if med_jit > 0 else 0.0
-            print(f"{name:<34s} {med_interp:11.2f} {med_jit:11.2f} {speedup:8.2f}x {med_comp_us:8.1f}us {nfn:6d}")
+            sp_t2 = med_interp / med_t2 if med_t2 > 0 else 0.0
+            sp_t3 = med_interp / med_t3 if med_t3 > 0 else 0.0
+            print(f"{name:<32s} {med_interp:7.2f}ms {med_t2:8.2f}ms {sp_t2:6.2f}x {med_t3:9.2f}ms {sp_t3:7.2f}x {med_comp_us:6.1f}us")
 
         # Dynamic One-Shot OLTP (500 uncached queries in one session, jit_above_cost = 0)
         print("\nInitializing pgbench (scale 5 = 500k accounts)...")
