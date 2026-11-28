@@ -1,68 +1,67 @@
-# pg_cpjit — A 127 KB, Zero-LLVM Postgres JIT + Page-Batch NEON Engine
+# pg_cpjit — a zero-LLVM, three-tier PostgreSQL JIT (ARM64 + x86-64)
 
-**`pg_cpjit`** is a standalone **127 KB**, **zero-LLVM** PostgreSQL 16–18 extension (PostgreSQL License) combining a microsecond `jit_provider` with a page-at-a-time ARM64 NEON `CustomScan`.
+`pg_cpjit` is a small (~140 KB) PostgreSQL 16–18 extension (PostgreSQL License) that replaces LLVM-based JIT with three progressively faster execution tiers. It runs on **ARM64 (NEON)** and **x86-64 (AVX-512 / AVX2)**.
 
-Instead of embedding a ~100 MB LLVM toolchain that spends 10–100 ms compiling expressions, `pg_cpjit` uses three layers:
+Instead of embedding a ~100 MB LLVM toolchain that spends 10–100 ms compiling an expression, it stitches pre-compiled machine code in microseconds:
 
-1. **Tier 1 — Copy-and-Patch `jit_provider` (`1–5 µs`)**: 83 pre-compiled `-O3` machine-code stencils (`11 KB`) stitched linearly into recycled 64 KB W^X slabs — handles general SQL expressions, joins, `CASE`, `ScalarArrayOp`, PL/pgSQL, and `ereport`/`siglongjmp` unwinding.
-2. **Tier 2 — Register-Routed Dataflow Compiler (`9–13 µs`, ARM64)**: Lifts hot `QUAL` and `Agg` `ExprState` pipelines into a CSE register DAG with live-range register recycling, on-demand `HeapTupleHeader` loads, branchless `FCCMP`/unsigned-range predicates, and 3-phase transactional leaf `COUNT`/`SUM`/`AVG` (Youngs-Cramer) updates — using Tier 1 as a 1-instruction atomic fallback for NULLs, NaN, group init, and overflow.
-3. **Tier 3 — Page-Batch `CustomScan` + ARM64 NEON SIMD (`CpBatchAgg`)**: Hooks `create_upper_paths_hook` (`UPPERREL_GROUP_AGG`) when the base relation's cheapest path is a sequential scan, scans whole 8 KB heap pages under one `BUFFER_LOCK_SHARE` using `PageIsAllVisible(page)` (with exact per-tuple `HeapTupleSatisfiesVisibility` on dirty pages), enforces `work_mem` on the group hash table, updates `pg_stat_user_tables`, and executes columnar-per-page ARM64 NEON filters + CSE vector DAGs.
+1. **Tier 1 — Copy-and-Patch `jit_provider` (1–5 µs).** 83 `-O3` stencils (~11 KB) are copied into recycled 64 KB W^X slabs and relocated with inline patches. Handles general SQL expressions, joins, `CASE`, `ScalarArrayOp`, PL/pgSQL, and `ereport`/`siglongjmp` unwinding.
+2. **Tier 2 — Register-routed dataflow compiler (9–13 µs).** Lifts hot `QUAL` and `Agg` `ExprState` pipelines into a CSE register DAG with live-range recycling, on-demand `HeapTupleHeader` loads, branchless range predicates, and transactional `COUNT`/`SUM`/`AVG` updates. Tier 1 remains as a per-row cold fallback for NULLs, NaN, group init, and overflow. Implemented twice: ARM64 (`FCCMP`) and x86-64 (byte-level encoder, RIP-relative literal pool, `ucomisd` + condition decomposition for PG's total float order).
+3. **Tier 3 — Page-batch `CustomScan` (`CpBatchAgg`).** Scans whole 8 KB heap pages under one `BUFFER_LOCK_SHARE`, uses `PageIsAllVisible()` with exact per-tuple MVCC checks on dirty pages, and runs columnar-per-page SIMD filters + a vector aggregate DAG (NEON on ARM64, AVX-512/AVX2 on x86-64). Respects `work_mem`, updates `pg_stat_user_tables`, and declines index scans.
 
 ---
 
-## Verified Benchmarks (PostgreSQL 18.7, Apple Silicon ARM64)
+## Why this is interesting (the honest version)
 
-Measured on an isolated local PostgreSQL 18.7 cluster (`shared_buffers = 512MB`, `work_mem = 64MB`, warmed buffers, synthetic 1M-row 13-column `NOT NULL` table, interleaved median of 7 runs per mode via `bench/bench_pg_cpjit.py`). Both **single-core** and **4-worker parallel PostgreSQL** baselines are reported explicitly:
+The useful result is not "10× faster". It is the crossover behaviour:
 
-### 1. Analytical Queries (1,000,000 rows, `jit_above_cost = 0`)
+- **LLVM JIT compile cost dominates short queries.** On this host, `llvmjit` spends ~26 ms compiling even a 100-row query; copy-and-patch compiles in single-digit microseconds. The 1M-row crossover: interpreter 40.0 ms, `llvmjit` 51.2 ms, pg_cpjit Tier 2 21.0 ms, Tier 3 10.0 ms.
+- **Compile-per-query still loses OLTP TPS.** With `jit_above_cost = 0`, `pgbench -S` is 3.7 % *slower* than the interpreter. PG 18 rebuilds `ExprState` on every executor start, so even a prepared statement recompiles (11 JIT functions on each `EXECUTE`). A compiled-code cache helps only marginally (+2.4 % on a short Tier 2 query).
+- **Tier 3 wins on wide/deform-heavy tables and is parity on narrow ones.** On the 13-column synthetic table it is 4.03× faster than 1-core PostgreSQL and 1.57× faster than 4-worker parallel on Q6; on a 4-column table it is at parity. `EXPLAIN ANALYZE` timings exaggerate the interpreter baseline because of per-row instrumentation — use TPS for OLTP claims.
+- **The x86 port was found by chasing crashes**, not by writing code: a missing REX.W on `movsxd` silently zero-extended negative int4 (sum off by 2³² per row), a wrong REX bit on `xorps` broke AVG's first-row guard, and a fallback trampoline that skipped its stack restore returned into the heap.
 
-| Query | 1c Interp | 4w Parallel PG | Tier 2 JIT (1c) | **Tier 3 NEON (1c)** | **vs 1c Interp** | **vs 4w Parallel** |
+That is the path this README documents, so others can reproduce it.
+
+---
+
+## Verified benchmarks
+
+### x86-64 Linux, PG 18.7 Debian 13, 1M-row synthetic 13-column table (median of 7 interleaved runs)
+
+| Query | 1c Interp | 4w parallel PG | Tier 2 JIT | **Tier 3 SIMD** | vs 1c | vs 4w |
 |---|---:|---:|---:|---:|---:|---:|
-| **TPC-H Q6** (filter + `float8` mul + `SUM`) | 50.56 ms | 18.15 ms | 18.08 ms | **4.75 ms** | **10.65×** | **3.82×** |
-| **TPC-H Q1** (filter + 7 aggs + `GROUP BY`) | 199.59 ms | 55.69 ms | 130.81 ms | **20.41 ms** | **9.78×** | **2.73×** |
-| **Heavy Expr Filter + Int4/Float8 Arith** | 82.78 ms | 29.89 ms | 38.76 ms | **13.40 ms** | **6.18×** | **2.23×** |
-| **Wide Deform 13-Col Aggregate** | 117.39 ms | 33.76 ms | 51.90 ms | **9.64 ms** | **12.17×** | **3.50×** |
+| TPC-H Q6 | 39.79 ms | 15.46 ms | 20.47 ms | **9.86 ms** | 4.03× | 1.57× |
+| TPC-H Q1 (7 aggs) | 221.04 ms | 55.84 ms | 193.39 ms | **25.90 ms** | 8.53× | 2.16× |
+| Heavy expr + int arith | 88.69 ms | 25.90 ms | 40.74 ms | **34.40 ms** | 2.58× | 0.75× |
+| Wide 13-col deform agg | 132.66 ms | 35.36 ms | 88.61 ms | **19.14 ms** | 6.93× | 1.85× |
 
-### 2. OLTP & Dynamic One-Shot SQL (`jit_above_cost = 0`)
+### Head-to-head vs PostgreSQL's LLVM JIT (same host, `jit_above_cost = 0`)
 
-| Workload | `jit = off` | `pg_cpjit` (`jit_above_cost = 0`) | Notes |
-|---|---:|---:|---|
-| **500 Dynamic Uncached Queries** | 10.0 µs/query | **9.0 µs/query** | **2.0 µs median / 3.0 µs p99** compile time (3 funcs/query) |
-| **`pgbench -S`** (4 clients, 5 interleaved × 5s rounds) | 70,110 ± 2,376 TPS | **68,643 ± 3,517 TPS** | **-2.1%** (within 1σ run-to-run noise; planner hook fast-exits on non-agg queries) |
+| Rows | Interpreter | llvmjit (total / compile) | pg_cpjit Tier 2 | pg_cpjit Tier 3 |
+|---:|---:|---:|---:|---:|
+| 100 | 0.02 ms | 25.59 ms (25.6 ms) | 0.01 ms | 0.01 ms |
+| 10,000 | 0.38 ms | 26.01 ms (25.7 ms) | 0.20 ms | 0.05 ms |
+| 100,000 | 4.25 ms | 28.53 ms (25.9 ms) | 1.87 ms | 0.49 ms |
+| 1,000,000 | 40.02 ms | 51.20 ms (26.3 ms) | 20.96 ms | 9.96 ms |
 
-### 3. Footprint & Verification
+### TPS matrix (pgbench, scale 5, 3 interleaved × 2 s rounds, mean ± sd)
 
-```text
-$ ls -lh pg_cpjit.dylib && otool -L pg_cpjit.dylib
--rwxr-xr-x  127K  pg_cpjit.dylib
-	/usr/lib/libSystem.B.dylib
-```
+`pgbench -S`, 4 clients: interpreter 147,173 ± 1,405 TPS; Tier 1+2 135,291 ± 1,917 TPS (−8 %); Tier 3 SIMD 8 133,849 ± 2,283 TPS. Full matrix across 1/4/8/16 clients and SIMD levels 0/4/8 is in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
-- **42/42** deterministic tests (`make test`): differential checks across Interp, Tier 1+2, and Tier 3; index non-hijack guard (`WHERE id = 42` uses `Index Only Scan`); `work_mem = 64kB` group hash cap; `pg_stat_user_tables` accounting; 2-session concurrent MVCC writer + mid-scan `VACUUM` invariant check; `GROUPING SETS` / `ROLLUP` / `FILTER` / `DISTINCT` / `NaN`; and 8 exact `ereport`/`siglongjmp` overflow & div-by-zero traps.
-- **200/200** randomized differential fuzz queries (`make fuzz`): 20 random schemas (0%–100% NULLs, dropped columns, `NaN`, `-0.0`, dirty & `VACUUM`ed pages) × 10 random SQL queries verified byte-for-byte across all 3 tiers.
+Correctness gates on every commit: **42/42** differential tests and **200/200** fuzz queries, each at SIMD levels **0, 4, 8**.
 
 ---
 
-## One-Command Repro (Docker — Includes `llvmjit` Head-to-Head)
-
-Stock Homebrew PostgreSQL 18.7 ships without LLVM (`USE_LLVM` undefined). To reproduce tests, fuzzing, and an automated **head-to-head `jit = off` vs `llvmjit` vs `pg_cpjit` crossover benchmark** on official `postgres:18`:
-
-```bash
-docker build -t pg_cpjit .
-docker run --rm pg_cpjit
-```
-
-### Local Build & Install (macOS ARM64 / Linux ARM64 & x86-64)
+## Quick start
 
 ```bash
 make
-make install   # copies pg_cpjit.dylib / pg_cpjit.so into $(pg_config --pkglibdir)
-make test      # 42 live PG differential + MVCC + cost-model tests
-make fuzz      # 200 randomized differential fuzz queries
-make bench     # 1M-row 1-core / 4-worker parallel / OLTP + llvmjit crossover (if installed)
+make install      # installs pg_cpjit.so into $(pg_config --pkglibdir)
+make test         # 42 live PostgreSQL differential + MVCC + cost-model tests
+make fuzz         # 200 randomized differential fuzz queries
+make bench        # analytical + llvmjit crossover + pgbench (needs llvmjit installed)
 ```
 
-Enable in `postgresql.conf` (restart required for `shared_preload_libraries` and `jit_provider`):
+`postgresql.conf`:
 
 ```ini
 shared_preload_libraries = 'pg_cpjit'
@@ -73,26 +72,38 @@ jit_expressions = on
 jit_tuple_deforming = on
 ```
 
-Toggle Tier 3 per session with `SET pg_cpjit.batch_scan = on | off;`.
+Session knobs (all `PGC_USERSET`):
+
+| GUC | Default | Meaning |
+|---|---|---|
+| `pg_cpjit.batch_scan` | `on` | Enable/disable Tier 3 `CpBatchAgg` |
+| `pg_cpjit.tier2` | `on` | Enable/disable Tier 2 dataflow upgrade (`nsteps >= 5`) |
+| `pg_cpjit.simd_level` | `-1` | Force Tier 3 ISA: `0` scalar, `4` AVX2/NEON, `8` AVX-512; `-1` auto |
+| `pg_cpjit.code_cache` | `on` | Cache compiled Tier 2 functions across executions of a cached plan |
+
+`simd_level` is a GUC because PostgreSQL 18 clears backend environments, so the older `CBPJIT_SIMD_LEVEL` environment knob is ignored inside backends.
 
 ---
 
-## Honest Limitations & Caveats
+## How to follow this path
 
-- **ARM64-only for Tier 2 & Tier 3 SIMD**: Tier 1 Copy-and-Patch works on Linux x86-64 and ARM64; Tier 2 (`src/dataflow.c`) is ARM64-only, and Tier 3 (`src/batch_scan.c`) uses explicit ARM64 NEON (`<arm_neon.h>`) with a scalar C loop on x86-64 (AVX2 is not yet implemented).
-- **No `NUMERIC` fast path yet**: Official TPC-H uses `DECIMAL`/`NUMERIC` columns, whereas the benchmark table uses `float8` and `int4`/`date`. Queries on `NUMERIC` columns cleanly fall back to PostgreSQL's interpreter/Tier 1.
-- **Fast path targets `!HEAP_HASNULL` fixed-width prefixes**: Nullable tables work correctly (and are fuzzed at 0%–100% NULL density), but individual rows with `HEAP_HASNULL` take the `heap_deform_tuple()` scalar path rather than NEON SIMD.
-- **Tier 3 is single-worker (non-parallel)**: `CpBatchAgg` does not yet implement parallel DSM block-range scanning; on huge tables with many parallel workers, parallel PostgreSQL narrows the gap (reported explicitly in the `vs 4w Parallel` column above).
-- **No index scans in Tier 3**: `CpBatchAgg` intentionally declines whenever an index scan beats a sequential scan (`cheapest_total_path->pathtype != T_SeqScan`) and uses `seq_page_cost * pages` so index plans are never hijacked.
-- **`work_mem`-bounded group hash table**: High-cardinality `GROUP BY` queries whose estimated hash table exceeds `work_mem` decline to PostgreSQL's disk-spilling `HashAggregate`/`GroupAggregate` (with a hard runtime `work_mem` guard if stats are stale).
-- **Local benchmark caveats**: Numbers above are from a single Apple Silicon machine on a synthetic 1M-row 13-column `NOT NULL` table, without a local macOS `llvmjit` comparison (Homebrew PG 18.7 omits LLVM; use the included `Dockerfile` for Linux `llvmjit` head-to-head numbers).
+1. **Read the design docs**: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/STENCILS.md`](docs/STENCILS.md), [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), [`docs/ROADMAP.md`](docs/ROADMAP.md).
+2. **Commit sequence that built the x86 port**: `4062800` Linux support → `e92dc1a` AVX-512/AVX2 engine → `bd55c2f` quick wins → `c5b5a4f` RWX slab → `7bbad49` x86 Tier 2 → `e5d87af` compiled-code cache.
+3. **Keep the gates green on every step**: `make test && make fuzz` with `CBPJIT_SIMD_LEVEL` set to 0/4/8. The fuzzer compares byte-for-byte against the interpreter.
+4. **Encoder lessons (x86-64)**: `movsxd` needs REX.W even for low registers; `xorps xmmN,xmmN` needs REX.R; a cold-fallback trampoline must restore `rdi`/`rsi` and `rsp` *before* the indirect jump; a literal pool plus RIP-relative `disp32` fixups replaces ARM literal pools and branch patching.
+5. **Measure TPS, not just EXPLAIN time**: `bench/tps_matrix.py` drives a pre-initialized cluster through all tier/ISA/client combinations using `PGOPTIONS`.
 
 ---
 
-## Documentation & License
+## Honest limitations & caveats
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Tier 1/2/3 internals, cost model, `work_mem` bounds, MVCC locking, and `ereport` unwinding.
-- [`docs/STENCILS.md`](docs/STENCILS.md) — 83 Tier 1 stencils, inline-asm hole barrier, and extraction integrity checks.
-- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — Full 1-core, 4-worker parallel, and 5-round `pgbench` methodology and results.
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Completed milestones and next steps.
-- Licensed under the [PostgreSQL License](LICENSE).
+- **OLTP with `jit_above_cost = 0` regresses** (~4–8 % on `pgbench -S`). Leave `jit_above_cost` at its default for short queries; the JIT path is for expensive expressions.
+- **No `NUMERIC` fast path**: those queries fall back to the interpreter/Tier 1.
+- **Fast path targets `!HEAP_HASNULL` fixed-width prefixes**; nullable rows correctly take the scalar path.
+- **Tier 3 is single-worker** (`CpBatchAgg` has no parallel DSM scan yet); 4-worker PostgreSQL can beat it on narrow tables.
+- **Tier 3 declines index scans** so plans are never hijacked.
+- **Group hash is `work_mem`-bounded** with a hard runtime guard for stale stats.
+- **x86 Tier 3 parity on narrow tables**: the SIMD engine is +63 % over scalar level 0, but the interpreter is already as fast on 4-column scans. Cross-page batching was tried and reverted — it was correct but gave no TPS gain while pinning extra buffers.
+- **Benchmarks are from one shared host**; treat sub-10 % deltas as noise.
+
+Licensed under the [PostgreSQL License](LICENSE).

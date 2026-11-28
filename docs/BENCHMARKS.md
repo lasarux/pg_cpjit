@@ -100,5 +100,15 @@ Because PG 18 rebuilds `ExprState` on every executor start, the provider now cac
 
 - **Single-core vs. 4-worker parallel**: Against 1-core PostgreSQL, Tier 3 Page-Batch NEON reaches **6.18×–12.17×**. Against a 4-worker parallel PostgreSQL scan, single-core Tier 3 is still **2.23×–3.82×** faster because it amortizes page locking/visibility (`PageIsAllVisible`), uses 4-wide/2-wide NEON SIMD, and avoids `TupleHashTable` per-row overhead.
 - **OLTP noise floor**: On `pgbench -S`, the `-2.1%` mean delta sits inside the `±3.4%–5.1%` round-to-round standard deviation. Non-aggregate OLTP queries exit `cpjit_upper_paths_hook` immediately (`!hasAggs && groupClause == NIL`) and skip Tier 2 when `steps_len <= 4`, keeping compilation at `2–3 µs`.
-- **Head-to-head `llvmjit`**: Homebrew PostgreSQL 18.7 on macOS does not build `llvmjit`; run `docker build -t pg_cpjit . && docker run --rm pg_cpjit` to execute the built-in `run_llvm_crossover()` benchmark (`100 → 10K → 100K → 1M` rows) on Linux `postgres:18`.
+- **Head-to-head `llvmjit`**: Debian PostgreSQL 18.7 ships `llvmjit.so`, so `bench/bench_pg_cpjit.py` runs the built-in crossover directly (no Docker needed). Measured on this host (`jit_above_cost = 0`):
+
+  | Rows | Interpreter | llvmjit total (compile) | pg_cpjit Tier 2 | pg_cpjit Tier 3 |
+  |---:|---:|---:|---:|---:|
+  | 100 | 0.02 ms | 25.59 ms (25.6 ms) | 0.01 ms | 0.01 ms |
+  | 10,000 | 0.38 ms | 26.01 ms (25.7 ms) | 0.20 ms | 0.05 ms |
+  | 100,000 | 4.25 ms | 28.53 ms (25.9 ms) | 1.87 ms | 0.49 ms |
+  | 1,000,000 | 40.02 ms | 51.20 ms (26.3 ms) | 20.96 ms | 9.96 ms |
+
+  The ~26 ms LLVM compile dominates for short queries; copy-and-patch compiles in single-digit microseconds, so it wins the crossover decisively. This is the main argument for the approach, even though both JIT tiers lose OLTP TPS when `jit_above_cost = 0` forces compilation of trivial expressions.
+- **Analytical numbers on the 13-column table**: the canonical `bench_pg_cpjit.py` run gives Q6 39.79/15.46/20.47/9.86 ms (1c / 4w / T2 / T3), Q1 221.04/55.84/193.39/25.90 ms, heavy expr 88.69/25.90/40.74/34.40 ms, wide deform 132.66/35.36/88.61/19.14 ms. Tier 3 parity on the narrow 4-column table is therefore a property of that table, not of the engine in general.
 - **Compile amortization**: PostgreSQL 18 builds a fresh `ExprState` on every executor start, so even a prepared statement recompiles on each `EXECUTE` (verified: 11 JIT functions per execution). With `jit_above_cost = 0` that cost is paid every time, which is why short queries lose. Winning on short queries requires either a provider-side compiled-code cache keyed by the expression/plan signature (future work), or leaving `jit_above_cost` at its default so trivial queries are never compiled in the first place.
