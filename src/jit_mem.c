@@ -2,6 +2,7 @@
  * pg_cpjit — Dual-OS W^X Executable Slab Manager (macOS MAP_JIT & Linux mmap)
  * ============================================================================ */
 #include "jit_mem.h"
+#include <stdio.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -16,6 +17,9 @@
 /* Backend-local slab recycle cache eliminates per-query mmap/munmap syscalls! */
 static CpJitSlab *slab_cache = NULL;
 static int        slab_cache_count = 0;
+
+/* -1 unknown; 1 = RWX mappings permitted (W^X toggles become no-ops); 0 = fallback */
+static int rwx_state = -1;
 
 void
 cpjit_mem_init(CpJitMemPool *pool)
@@ -45,10 +49,29 @@ alloc_new_slab(size_t min_bytes)
 #if defined(__APPLE__)
     prot |= PROT_EXEC;
     flags |= MAP_JIT;
+#else
+    /* On Linux, try a single RWX mapping so the W^X toggles become no-ops
+     * (compile cost drops from ~3us of syscalls to a memcpy). If the kernel
+     * or security policy forbids it, fall back to mprotect toggling. */
+    if (rwx_state < 0)
+    {
+        void *t = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (t != MAP_FAILED)
+        {
+            munmap(t, 4096);
+            rwx_state = 1;
+        }
+        else
+            rwx_state = 0;
+    }
+    if (rwx_state)
+        prot |= PROT_EXEC;
 #endif
     void *mem = mmap(NULL, sz, prot, flags, -1, 0);
     if (mem == MAP_FAILED)
         return NULL;
+
 
     CpJitSlab *slab = (CpJitSlab *) __builtin_malloc(sizeof(CpJitSlab));
     if (!slab)
@@ -90,6 +113,8 @@ cpjit_mem_write_enable(uint8_t *ptr, size_t len)
     (void) len;
     pthread_jit_write_protect_np(0);
 #else
+    if (rwx_state > 0)
+        return;                     /* slabs are mapped RWX; toggles are no-ops */
     long ps = sysconf(_SC_PAGESIZE);
     uintptr_t start = (uintptr_t) ptr & ~(uintptr_t) (ps - 1);
     uintptr_t end = ((uintptr_t) ptr + len + ps - 1) & ~(uintptr_t) (ps - 1);
@@ -104,6 +129,8 @@ cpjit_mem_exec_enable(uint8_t *ptr, size_t len)
     pthread_jit_write_protect_np(1);
     sys_icache_invalidate(ptr, len);
 #else
+    if (rwx_state > 0)
+        return;
     long ps = sysconf(_SC_PAGESIZE);
     uintptr_t start = (uintptr_t) ptr & ~(uintptr_t) (ps - 1);
     uintptr_t end = ((uintptr_t) ptr + len + ps - 1) & ~(uintptr_t) (ps - 1);

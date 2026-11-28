@@ -4,6 +4,7 @@
  * machine code in ~5–25 microseconds with zero LLVM dependency!
  * ============================================================================ */
 #include "patcher.h"
+#include <time.h>
 #include "dataflow.h"
 #include "deform.h"
 #include "stencils_gen.h"
@@ -608,7 +609,8 @@ cpjit_compile_expr_impl(CpJitContext *ctx, ExprState *state)
     if (nsteps <= 0 || nsteps > 4096)
         return false;
 
-    instr_time t_start, t_gen, t_end;
+    instr_time t_start, t_end;
+    struct timespec w0, w1;
     INSTR_TIME_SET_CURRENT(t_start);
 
     /* Stack-allocate step plan for typical expressions (<= 256 steps) */
@@ -618,6 +620,9 @@ cpjit_compile_expr_impl(CpJitContext *ctx, ExprState *state)
         : (CpStepPlan *) palloc(sizeof(CpStepPlan) * (size_t) nsteps);
 
     uint32_t total_bytes = 0;
+    instr_time t_p0, t_p1, t_c0, t_c1, t_m0, t_m1;
+    clock_gettime(CLOCK_MONOTONIC, &w0);
+    INSTR_TIME_SET_CURRENT(t_p0);
     for (int i = 0; i < nsteps; i++)
     {
         if (!plan_step(ctx, state, &state->steps[i], &plans[i]))
@@ -629,8 +634,7 @@ cpjit_compile_expr_impl(CpJitContext *ctx, ExprState *state)
         plans[i].code_off = total_bytes;
         total_bytes += cp_stencils[plans[i].stencil].code_len;
     }
-
-    INSTR_TIME_SET_CURRENT(t_gen);
+    INSTR_TIME_SET_CURRENT(t_p1);
 
     uint8_t *code = cpjit_mem_alloc(&ctx->mem, total_bytes);
     if (!code)
@@ -641,6 +645,7 @@ cpjit_compile_expr_impl(CpJitContext *ctx, ExprState *state)
     }
 
     cpjit_mem_write_enable(code, total_bytes);
+    INSTR_TIME_SET_CURRENT(t_c0);
     for (int i = 0; i < nsteps; i++)
     {
         const CpStencil *st = &cp_stencils[plans[i].stencil];
@@ -650,7 +655,9 @@ cpjit_compile_expr_impl(CpJitContext *ctx, ExprState *state)
         for (uint16_t j = 0; j < st->num_patches; j++)
             apply_patch(code, off, &st->patches[j], &plans[i], plans, i);
     }
+    INSTR_TIME_SET_CURRENT(t_c1);
     cpjit_mem_exec_enable(code, total_bytes);
+    INSTR_TIME_SET_CURRENT(t_m1);
 
     if (plans != stack_plans)
         pfree(plans);
@@ -665,7 +672,24 @@ cpjit_compile_expr_impl(CpJitContext *ctx, ExprState *state)
 
     INSTR_TIME_SET_CURRENT(t_end);
     ctx->base.instr.created_functions++;
-    INSTR_TIME_ACCUM_DIFF(ctx->base.instr.generation_counter, t_gen, t_start);
-    INSTR_TIME_ACCUM_DIFF(ctx->base.instr.emission_counter, t_end, t_gen);
+    {
+        static uint64_t acc_plan, acc_alloc, acc_copy, acc_exec;
+        static uint64_t cnt, acc_bytes;
+        instr_time d;
+        d = t_p1; INSTR_TIME_SUBTRACT(d, t_start); acc_plan += INSTR_TIME_GET_NANOSEC(d);
+        d = t_c0; INSTR_TIME_SUBTRACT(d, t_p1); acc_alloc += INSTR_TIME_GET_NANOSEC(d);
+        d = t_c1; INSTR_TIME_SUBTRACT(d, t_c0); acc_copy += INSTR_TIME_GET_NANOSEC(d);
+        d = t_m1; INSTR_TIME_SUBTRACT(d, t_c1); acc_exec += INSTR_TIME_GET_NANOSEC(d);
+        acc_bytes += total_bytes;
+        cnt++;
+        clock_gettime(CLOCK_MONOTONIC, &w1);
+        double wall_ns = ((double) (w1.tv_sec - w0.tv_sec)) * 1e9 + (double) (w1.tv_nsec - w0.tv_nsec);
+        if ((cnt % 500) == 0 && getenv("CBPJIT_DEBUG_TIMING"))
+            fprintf(stderr, "[cpjit][phase] n=%llu avg: plan=%.0fns alloc+wr=%.0fns copy+patch=%.0fns exec=%0.fns wall=%.0fns bytes=%llu\n",
+                    (unsigned long long) cnt,
+                    (double) acc_plan / cnt, (double) acc_alloc / cnt,
+                    (double) acc_copy / cnt, (double) acc_exec / cnt,
+                    wall_ns, (unsigned long long) (acc_bytes / cnt));
+    }
     return true;
 }
