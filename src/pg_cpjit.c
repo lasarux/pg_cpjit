@@ -12,6 +12,8 @@
 #include "utils/guc.h"
 #include "utils/memutils.h"
 
+#include <string.h>
+
 #include "batch_scan.h"
 #include "patcher.h"
 
@@ -20,11 +22,86 @@ PG_MODULE_MAGIC;
 /* Tier 2 dataflow upgrade enable flag (GUC: pg_cpjit.tier2) */
 bool cpjit_tier2_enabled = true;
 
+/* Backend-local cache of compiled Tier 2 dataflow functions.
+ *
+ * Tier 2 code only embeds global constants (TTSOps, literals, the fallback
+ * function) and derives everything else from (state, econtext) at runtime,
+ * so it is safe to reuse across executions of the same cached plan.
+ * A fresh ExprState is rebuilt on every executor start even for prepared
+ * statements, so without this cache the compile cost is paid every time. */
+#define CPJIT_CODE_CACHE_MAX 256
+
+typedef struct CpCodeCacheEntry
+{
+    uint64_t  key;
+    uint8_t  *code;         /* copy owned by cp_cache_mem */
+    size_t    nbytes;
+    size_t    fb_off;       /* tier1-fallback literal slot in the copy */
+    bool      valid;
+} CpCodeCacheEntry;
+
+static CpCodeCacheEntry cp_code_cache[CPJIT_CODE_CACHE_MAX];
+static int             cp_code_cache_next = 0;
+static bool            cpjit_code_cache_enabled = true;
+static CpJitMemPool    cp_cache_mem;   /* persistent; never freed per query */
+
+static uint64_t
+cpjit_expr_key(const ExprState *state)
+{
+    uint64_t h = 1469598103934665603ULL;   /* FNV-1a 64-bit */
+#define CP_MIX(v) do { h ^= (uint64_t)(v); h *= 1099511628211ULL; } while (0)
+    CP_MIX((uintptr_t) state->expr);
+    CP_MIX(state->parent ? (uintptr_t) state->parent->plan : 0);
+    CP_MIX((uint32_t) state->steps_len);
+    for (int i = 0; i < state->steps_len; i++)
+        CP_MIX((uint32_t) state->steps[i].opcode);
+#undef CP_MIX
+    return h;
+}
+
+static CpCodeCacheEntry *
+cpjit_cache_lookup(uint64_t key)
+{
+    for (int i = 0; i < CPJIT_CODE_CACHE_MAX; i++)
+        if (cp_code_cache[i].valid && cp_code_cache[i].key == key)
+            return &cp_code_cache[i];
+    return NULL;
+}
+
+static void
+cpjit_cache_insert(uint64_t key, ExprStateEvalFunc fn, size_t nbytes,
+                   size_t fb_off)
+{
+    int      slot = cp_code_cache_next++ % CPJIT_CODE_CACHE_MAX;
+    uint8_t *p = cpjit_mem_alloc(&cp_cache_mem, nbytes);
+
+    if (!p)
+        return;
+    cpjit_mem_write_enable(p, nbytes);
+    memcpy(p, (const void *) fn, nbytes);
+    cpjit_mem_exec_enable(p, nbytes);
+    cp_code_cache[slot].key = key;
+    cp_code_cache[slot].code = p;
+    cp_code_cache[slot].nbytes = nbytes;
+    cp_code_cache[slot].fb_off = fb_off;
+    cp_code_cache[slot].valid = true;
+}
+
 /* Standard extension init (runs via shared_preload_libraries = 'pg_cpjit' or LOAD 'pg_cpjit') */
 PGDLLEXPORT void
 _PG_init(void)
 {
     cpjit_batch_scan_init();
+    cpjit_mem_init(&cp_cache_mem);
+
+    DefineCustomBoolVariable("pg_cpjit.code_cache",
+                             "Cache compiled Tier 2 functions across executions of a cached plan.",
+                             NULL,
+                             &cpjit_code_cache_enabled,
+                             true,
+                             PGC_USERSET,
+                             0,
+                             NULL, NULL, NULL);
 
     DefineCustomBoolVariable("pg_cpjit.tier2",
                              "Enable Tier 2 dataflow code generation for non-trivial expressions.",
@@ -111,9 +188,44 @@ cpjit_compile_expr(ExprState *state)
         estate->es_jit = &ctx->base;
     }
 
-    return cpjit_compile_expr_impl(ctx, state);
-}
+    uint64_t key = cpjit_expr_key(state);
+    if (cpjit_code_cache_enabled)
+    {
+        CpCodeCacheEntry *ent = cpjit_cache_lookup(key);
+        if (ent)
+        {
+            /* Compile Tier 1 fresh: the cached Tier 2 code embeds a pointer
+             * to that execution's fallback, which must point at live code. */
+            ctx->reuse_tier2 = true;
+            bool ok = cpjit_compile_expr_impl(ctx, state);
+            ctx->reuse_tier2 = false;
+            if (!ok)
+                return false;
 
+            uint8_t *p = cpjit_mem_alloc(&ctx->mem, ent->nbytes);
+            if (!p)
+                return true;                /* keep the fresh Tier 1 function */
+            cpjit_mem_write_enable(p, ent->nbytes);
+            memcpy(p, ent->code, ent->nbytes);
+            if (ent->fb_off + 8 <= ent->nbytes)
+            {
+                uintptr_t tier1 = (uintptr_t) state->evalfunc;
+                memcpy(p + ent->fb_off, &tier1, 8);
+            }
+            cpjit_mem_exec_enable(p, ent->nbytes);
+            state->evalfunc = (ExprStateEvalFunc) p;
+            state->evalfunc_private = ctx;
+            ctx->tier2_installed = true;
+            ctx->tier2_bytes = ent->nbytes;
+            return true;
+        }
+    }
+
+    bool ok = cpjit_compile_expr_impl(ctx, state);
+    if (ok && cpjit_code_cache_enabled && ctx->tier2_installed && ctx->tier2_bytes)
+        cpjit_cache_insert(key, state->evalfunc, ctx->tier2_bytes, ctx->tier2_fb_off);
+    return ok;
+}
 /* PostgreSQL JIT Provider Initialization Entry Point */
 PGDLLEXPORT void
 _PG_jit_provider_init(JitProviderCallbacks *cb)

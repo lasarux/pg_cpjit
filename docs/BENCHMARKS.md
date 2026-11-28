@@ -68,6 +68,30 @@ Measured on the Linux x86-64 port after the Tier 2 bring-up. `pgbench` scale 5 (
 - Tier 3 SIMD 8 is at parity with the interpreter on the simple predicate and slightly ahead at 16 clients; forcing SIMD 0/4 stays within noise for this workload.
 - With `jit_above_cost = 0`, **every** query is compiled. On tiny OLTP and single-aggregate expressions the compile cost plus copy-and-patch dispatch exceeds the interpreted per-row cost, so both JIT tiers trail the baseline. The win requires expressions heavy enough to amortize compilation (see §2) or a path that reuses compiled code across executions.
 
+### Analytical TPS — TPC-H Q6, 1,000,000 rows (`max_parallel_workers_per_gather=0`)
+
+| Config | 1 client | 4 clients | 8 clients |
+|---|---:|---:|---:|
+| Baseline (`jit=off`) | 141.13 ± 0.38 | 462.21 ± 3.68 | 877.68 ± 3.55 |
+| Tier 1+2 | 66.83 ± 0.58 | 243.63 ± 1.09 | 412.12 ± 1.44 |
+| Tier 3, SIMD 0 | 128.69 ± 0.41 | 431.56 ± 1.34 | 825.88 ± 1.99 |
+| Tier 3, SIMD 4 | 131.20 ± 0.36 | 437.75 ± 1.85 | 835.78 ± 2.00 |
+| Tier 3, SIMD 8 | 140.11 ± 0.43 | 463.57 ± 2.56 | 875.49 ± 1.16 |
+
+A scan-only variant (`sum(l_extendedprice), sum(l_discount), count(*)` over the same 1M rows) gives the same picture: Tier 3 SIMD 8 is at parity with the interpreter (149.3 vs 149.5 TPS), while `EXPLAIN ANALYZE` reports 9.9 ms vs 52.7 ms — the seq-scan baseline is inflated by per-row instrumentation, so **do not read EXPLAIN timings as TPS**.
+
+### Compiled-code cache (`pg_cpjit.code_cache`)
+
+Because PG 18 rebuilds `ExprState` on every executor start, the provider now caches compiled Tier 2 functions in a backend-local pool (256 entries, round-robin). On a cache hit Tier 1 is still compiled fresh — its code is the cold-fallback target — and the cached Tier 2 copy has its fallback literal re-pointed to that fresh Tier 1 function. This keeps the fallback safe while skipping Tier 2 emission.
+
+| Workload | Cache off | Cache on | Delta |
+|---|---:|---:|---:|
+| Short Tier 2 query (`count(*), sum(a)` on 4 rows), 1 client | 43,732 ± 1,418 TPS | 44,786 ± 939 TPS | **+2.4%** |
+| 500k-row aggregate scan, 1/4/8 clients | 78 / 289 / 489 TPS | 77 / 288 / 488 TPS | within noise |
+| TPC-H Q6, 1/4/8 clients | 66.8 / 243.0 / 409.6 TPS | 67.3 / 244.1 / 410.1 TPS | within noise |
+
+`EXPLAIN ANALYZE` on a repeated prepared statement confirms the mechanism: JIT functions drop from 3 to 2 on the second execution with the cache on, and stay at 3 with it off. The TPS gain is small because Tier 1 still has to be compiled, and because on scan-heavy queries the per-row work dominates compile cost.
+
 ---
 
 ## 4. Reading the Numbers Honestly

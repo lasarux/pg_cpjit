@@ -667,8 +667,11 @@ cpjit_compile_expr_impl(CpJitContext *ctx, ExprState *state)
     state->evalfunc = (ExprStateEvalFunc) code;
     state->evalfunc_private = ctx;
 
-    if (cpjit_tier2_enabled && nsteps >= 5)
-        cpjit_try_compile_dataflow(ctx, state, code);
+    ctx->tier2_installed = false;
+    ctx->tier2_bytes = 0;
+    if (!ctx->reuse_tier2 && cpjit_tier2_enabled && nsteps >= 5 &&
+        cpjit_try_compile_dataflow(ctx, state, code))
+        ctx->tier2_installed = true;
 
     INSTR_TIME_SET_CURRENT(t_end);
     ctx->base.instr.created_functions++;

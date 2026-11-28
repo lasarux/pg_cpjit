@@ -1563,6 +1563,7 @@ cpjit_try_compile_dataflow(CpJitContext *ctx,
     int fb_tramp_idx = a.ncode;
     /* Trampoline: ldr x15, #lit_tier1; br x15  (works at ANY 64-bit distance!) */
     a_ldr_lit_x(&a, REG_TMP1, (uint64_t)(uintptr_t) tier1_fallback);
+    int fb_lit = a.nlits - 1;      /* tier1_fallback is the last literal added */
     a_emit(&a, 0xD61F0000U | ((uint32_t) REG_TMP1 << 5)); /* br x15 */
 
     if (a.overflow)
@@ -1572,6 +1573,7 @@ cpjit_try_compile_dataflow(CpJitContext *ctx,
     if (a.ncode & 1)
         a_emit(&a, 0xD503201FU); /* NOP */
     int lit_base_word = a.ncode;
+    ctx->tier2_fb_off = (size_t) lit_base_word + (size_t) fb_lit * 8;
 
     /* Patch all fallback and literal-pool fixups */
     for (int i = 0; i < a.nfixups; i++)
@@ -1619,6 +1621,8 @@ cpjit_try_compile_dataflow(CpJitContext *ctx,
 
     state->evalfunc = (ExprStateEvalFunc) buf;
     state->evalfunc_private = ctx;
+    ctx->tier2_installed = true;
+    ctx->tier2_bytes = total_bytes;
     return true;
 }
 #elif defined(__x86_64__) || defined(_M_X64)
@@ -2931,7 +2935,8 @@ cpjit_try_compile_dataflow(CpJitContext *ctx,
         x_put(&a, r2, 5);
         x_restore_sp(&a);
     }
-    x_jmp_lit(&a, (uint16_t) x_add_lit(&a, (uint64_t)(uintptr_t) tier1_fallback));
+    int fb_lit = x_add_lit(&a, (uint64_t)(uintptr_t) tier1_fallback);
+    x_jmp_lit(&a, (uint16_t) fb_lit);
 
     if (a.overflow)
         return false;
@@ -2945,6 +2950,7 @@ cpjit_try_compile_dataflow(CpJitContext *ctx,
     if (a.overflow)
         return false;
     int lit_base_off = a.ncode;
+    ctx->tier2_fb_off = (size_t) lit_base_off + (size_t) fb_lit * 8;
 
     /* Patch all fallback, fail and literal-pool fixups */
     for (int i = 0; i < a.nfixups; i++)
@@ -2988,6 +2994,8 @@ cpjit_try_compile_dataflow(CpJitContext *ctx,
 
     state->evalfunc = (ExprStateEvalFunc) buf;
     state->evalfunc_private = ctx;
+    ctx->tier2_installed = true;
+    ctx->tier2_bytes = total_bytes;
     return true;
 }
 
