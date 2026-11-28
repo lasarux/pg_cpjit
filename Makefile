@@ -25,7 +25,7 @@ CFLAGS := -O2 -Wall -Wextra -Wno-unused-parameter -fPIC $(SYSROOT_FLAGS) $(PG_CP
 
 TARGET := pg_cpjit.$(SHLIB_EXT)
 
-.PHONY: all clean test bench install
+.PHONY: all clean test fuzz bench install
 
 all: $(TARGET)
 
@@ -64,6 +64,9 @@ install: $(TARGET)
 
 test: $(TARGET)
 	python3 tests/run_pg_tests.py
+
+fuzz: $(TARGET)
+	python3 tests/fuzz_diff.py
 
 bench: $(TARGET)
 	python3 bench/bench_pg_cpjit.py

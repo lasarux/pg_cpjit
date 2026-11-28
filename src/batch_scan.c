@@ -30,12 +30,14 @@
 #include "nodes/nodeFuncs.h"
 #include "nodes/pathnodes.h"
 #include "nodes/plannodes.h"
+#include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
 #include "optimizer/planner.h"
 #include "optimizer/tlist.h"
 #include "parser/parsetree.h"
+#include "pgstat.h"
 #include "storage/bufmgr.h"
 #include "storage/bufpage.h"
 #include "utils/builtins.h"
@@ -44,6 +46,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/selfuncs.h"
 #include "utils/snapmgr.h"
 
 #include <float.h>
@@ -227,6 +230,7 @@ typedef struct CbAggState
 typedef struct CbGroupEntry
 {
     bool       occupied;
+    uint8_t    null_mask;  /* bit k = 1 if keys[k] IS NULL */
     uint64_t   hash;
     int64_t    keys[CB_MAX_GRP_COLS];
     CbAggState aggs[CB_MAX_AGGS];
@@ -772,12 +776,12 @@ cb_cmp_f64_pg(double a, double b, CbCmp cmp)
  * L1-Resident Open-Addressed Group Hash Table
  * ============================================================================ */
 static inline uint64_t
-cb_hash_keys(const int64_t *keys, int nkeys)
+cb_hash_keys(const int64_t *keys, uint8_t null_mask, int nkeys)
 {
-    uint64_t h = 0x9E3779B97F4A7C15ULL;
+    uint64_t h = 0x9E3779B97F4A7C15ULL ^ ((uint64_t) null_mask * 0x517CC1B727220A95ULL);
     for (int i = 0; i < nkeys; i++)
     {
-        uint64_t k = (uint64_t) keys[i];
+        uint64_t k = (null_mask & (1U << i)) ? 0ULL : (uint64_t) keys[i];
         h ^= k * 0xBF58476D1CE4E5B9ULL;
         h = (h ^ (h >> 30)) * 0x94D049BB133111EBULL;
     }
@@ -805,6 +809,16 @@ static void
 cb_ht_grow(CpBatchScanState *st)
 {
     uint32_t new_cap = st->ht_cap * 2;
+    size_t max_bytes = (size_t) work_mem * 1024ULL;
+    size_t min_bytes = (size_t) CB_INIT_HT_CAP * sizeof(CbGroupEntry);
+    if (max_bytes < min_bytes)
+        max_bytes = min_bytes;
+    if ((size_t) new_cap * sizeof(CbGroupEntry) > max_bytes)
+        ereport(ERROR,
+                (errcode(ERRCODE_INSUFFICIENT_RESOURCES),
+                 errmsg("pg_cpjit.batch_scan group hash table exceeded work_mem (%d kB)", work_mem),
+                 errhint("Increase work_mem or set pg_cpjit.batch_scan = off.")));
+
     CbGroupEntry *new_ht = (CbGroupEntry *) palloc0(sizeof(CbGroupEntry) * new_cap);
     uint32_t mask = new_cap - 1;
     uint32_t new_count = 0;
@@ -833,23 +847,23 @@ cb_ht_grow(CpBatchScanState *st)
 }
 
 static inline uint32_t
-cb_ht_find_or_insert(CpBatchScanState *st, const int64_t *keys)
+cb_ht_find_or_insert(CpBatchScanState *st, const int64_t *keys, uint8_t null_mask)
 {
     int nk = st->spec.ngrp_cols;
     if (__builtin_expect((st->ht_count + 1) * 2 > st->ht_cap, 0))
         cb_ht_grow(st);
 
-    uint64_t h = cb_hash_keys(keys, nk);
+    uint64_t h = cb_hash_keys(keys, null_mask, nk);
     uint32_t mask = st->ht_cap - 1;
     uint32_t slot = (uint32_t)(h & mask);
     while (st->ht[slot].occupied)
     {
-        if (st->ht[slot].hash == h)
+        if (st->ht[slot].hash == h && st->ht[slot].null_mask == null_mask)
         {
             bool match = true;
             for (int k = 0; k < nk; k++)
             {
-                if (st->ht[slot].keys[k] != keys[k])
+                if (!(null_mask & (1U << k)) && st->ht[slot].keys[k] != keys[k])
                 {
                     match = false;
                     break;
@@ -862,9 +876,10 @@ cb_ht_find_or_insert(CpBatchScanState *st, const int64_t *keys)
     }
 
     st->ht[slot].occupied = true;
+    st->ht[slot].null_mask = null_mask;
     st->ht[slot].hash = h;
     for (int k = 0; k < nk; k++)
-        st->ht[slot].keys[k] = keys[k];
+        st->ht[slot].keys[k] = (null_mask & (1U << k)) ? 0 : keys[k];
     st->group_order[st->ht_count++] = slot;
     return slot;
 }
@@ -1471,7 +1486,11 @@ cb_accum_page(CpBatchScanState *st, const uint8_t *const *ptrs,
         return;
     }
 
-    /* Grouped aggregate: resolve group slot indices once per batch, then scatter */
+    /* Grouped aggregate: pre-grow hash table so it NEVER rehashes mid-batch
+     * (which would invalidate earlier grp_slots[0..i-1] indices)! */
+    while ((st->ht_count + (uint32_t) nsel) * 2 > st->ht_cap)
+        cb_ht_grow(st);
+
     uint32_t grp_slots[CB_MAX_BATCH];
     int nk = sp->ngrp_cols;
     for (int i = 0; i < nsel; i++)
@@ -1493,7 +1512,7 @@ cb_accum_page(CpBatchScanState *st, const uint8_t *const *ptrs,
                 keys[k] = v;
             }
         }
-        grp_slots[i] = cb_ht_find_or_insert(st, keys);
+        grp_slots[i] = cb_ht_find_or_insert(st, keys, 0);
     }
 
     CbGroupEntry *ht = st->ht;
@@ -1740,22 +1759,26 @@ cb_eval_slow_tuple(CpBatchScanState *st, HeapTuple tup, TupleDesc tupdesc)
         }
     }
 
-    /* Resolve group (NULL group key maps to sentinel INT64_MIN — rare on fixed tables) */
+    /* Resolve group with exact NULL key tracking via null_mask */
     uint32_t gslot = 0;
     if (sp->ngrp_cols > 0)
     {
         int64_t keys[CB_MAX_GRP_COLS];
+        uint8_t null_mask = 0;
         for (int k = 0; k < sp->ngrp_cols; k++)
         {
             int att = sp->grp_cols[k].attnum;
             if (nulls[att])
-                keys[k] = INT64_MIN;
+            {
+                keys[k] = 0;
+                null_mask |= (uint8_t)(1U << k);
+            }
             else if (sp->grp_cols[k].ty == CTY_I32)
                 keys[k] = (int64_t) DatumGetInt32(vals[att]);
             else
                 keys[k] = DatumGetInt64(vals[att]);
         }
-        gslot = cb_ht_find_or_insert(st, keys);
+        gslot = cb_ht_find_or_insert(st, keys, null_mask);
     }
 
     int64_t ai64[CB_MAX_EXPR_NODES];
@@ -1858,6 +1881,9 @@ cb_run_full_scan(CpBatchScanState *st)
                       snapshot->snapshot_type == SNAPSHOT_MVCC &&
                       !snapshot->takenDuringRecovery);
 
+    /* Account sequential scan in pg_stat_user_tables */
+    pgstat_count_heap_scan(rel);
+
     for (BlockNumber blkno = 0; blkno < nblocks; blkno++)
     {
         CHECK_FOR_INTERRUPTS();
@@ -1874,6 +1900,7 @@ cb_run_full_scan(CpBatchScanState *st)
             st->stat_all_vis_pages++;
 
         int nbatch = 0;
+        uint64_t page_slow = 0;
         for (OffsetNumber offnum = FirstOffsetNumber;
              offnum <= maxoff;
              offnum = OffsetNumberNext(offnum))
@@ -1905,6 +1932,7 @@ cb_run_full_scan(CpBatchScanState *st)
                 ItemPointerSet(&loctup.t_self, blkno, offnum);
                 cb_eval_slow_tuple(st, &loctup, tupdesc);
                 st->stat_slow_rows++;
+                page_slow++;
             }
         }
 
@@ -1912,9 +1940,14 @@ cb_run_full_scan(CpBatchScanState *st)
         {
             st->stat_fast_rows += (uint64_t) nbatch;
             int nsel = cb_filter_page(sp, ptrs, nbatch, sel, vbufs);
+            if (st->css.ss.ps.instrument && nbatch > nsel)
+                st->css.ss.ps.instrument->nfiltered1 += (double)(nbatch - nsel);
             if (nsel > 0)
                 cb_accum_page(st, ptrs, sel, nsel, vbufs);
         }
+
+        if ((nbatch > 0 || page_slow > 0) && pgstat_should_count_relation(rel))
+            rel->pgstat_info->counts.tuples_returned += (PgStat_Counter)((uint64_t) nbatch + page_slow);
 
         UnlockReleaseBuffer(buf);
     }
@@ -1971,11 +2004,19 @@ cp_batch_exec(CustomScanState *node)
     for (int k = 0; k < sp->ngrp_cols; k++)
     {
         int oc = sp->grp_cols[k].out_col;
-        slot->tts_isnull[oc] = false;
-        if (sp->grp_cols[k].ty == CTY_I32)
-            slot->tts_values[oc] = Int32GetDatum((int32_t) g->keys[k]);
+        if (g->null_mask & (1U << k))
+        {
+            slot->tts_isnull[oc] = true;
+            slot->tts_values[oc] = (Datum) 0;
+        }
         else
-            slot->tts_values[oc] = Int64GetDatum(g->keys[k]);
+        {
+            slot->tts_isnull[oc] = false;
+            if (sp->grp_cols[k].ty == CTY_I32)
+                slot->tts_values[oc] = Int32GetDatum((int32_t) g->keys[k]);
+            else
+                slot->tts_values[oc] = Int64GetDatum(g->keys[k]);
+        }
     }
 
     for (int ai = 0; ai < sp->naggs; ai++)
@@ -2169,11 +2210,15 @@ cpjit_upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
     if (!cpjit_batch_scan_enabled || stage != UPPERREL_GROUP_AGG || !extra)
         return;
 
+    Query *parse = root->parse;
+    /* Zero-cost fast exit for non-aggregate OLTP queries */
+    if (!parse->hasAggs && parse->groupClause == NIL)
+        return;
+
     GroupPathExtraData *gd = (GroupPathExtraData *) extra;
     if (gd->havingQual != NULL)
         return;
 
-    Query *parse = root->parse;
     if (parse->groupingSets != NIL || parse->distinctClause != NIL ||
         parse->hasWindowFuncs || parse->hasTargetSRFs || parse->hasSubLinks)
         return;
@@ -2182,12 +2227,19 @@ cpjit_upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
         bms_num_members(input_rel->relids) != 1)
         return;
 
+    /* NEVER hijack index scans! Only compete when the base relation's cheapest
+     * access path is a sequential scan (not IndexScan / IndexOnlyScan / Bitmap). */
+    if (!input_rel->cheapest_total_path ||
+        input_rel->cheapest_total_path->pathtype != T_SeqScan)
+        return;
+
     Index rti = bms_singleton_member(input_rel->relids);
     RangeTblEntry *rte = planner_rt_fetch(rti, root);
     if (!rte || rte->rtekind != RTE_RELATION || rte->inh || rte->securityQuals != NIL)
         return;
 
     /* Require every GROUP BY clause to be a bare Var on rti (not e.g. grp % 4) */
+    List *group_exprs = NIL;
     ListCell *glc;
     foreach(glc, parse->groupClause)
     {
@@ -2197,6 +2249,7 @@ cpjit_upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
             gexpr = (Node *) ((RelabelType *) gexpr)->arg;
         if (!gexpr || !IsA(gexpr, Var) || (Index) ((Var *) gexpr)->varno != rti)
             return;
+        group_exprs = lappend(group_exprs, gexpr);
     }
 
     /* Extract bare group Vars and Aggrefs from output_rel->reltarget->exprs
@@ -2225,9 +2278,24 @@ cpjit_upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
                                       input_rel->baserestrictinfo,
                                       bare_exprs);
     }
-    /* Ensure groupClause count matches our lifted group cols (rejects GROUP BY expr) */
+    /* Ensure groupClause count matches our lifted group cols */
     if (eligible && list_length(parse->groupClause) != probe.ngrp_cols)
         eligible = false;
+
+    /* Estimate group cardinality via PG's own estimate_num_groups() and enforce
+     * work_mem bound so high-cardinality GROUP BY uses PG's disk-spilling HashAgg! */
+    double est_groups = 1.0;
+    if (eligible && probe.ngrp_cols > 0)
+    {
+        double in_rows = input_rel->rows > 0.0 ? input_rel->rows :
+                         (input_rel->tuples > 0.0 ? input_rel->tuples : 1000.0);
+        est_groups = estimate_num_groups(root, group_exprs, in_rows, NULL, NULL);
+        if (rel->rd_rel->reltuples < 0 && in_rows > est_groups)
+            est_groups = in_rows;
+        double max_mem = (double) work_mem * 1024.0;
+        if (est_groups * 2.0 * (double) sizeof(CbGroupEntry) > max_mem)
+            eligible = false;
+    }
 
     table_close(rel, NoLock);
 
@@ -2250,13 +2318,21 @@ cpjit_upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
     cpath->path.parallel_aware = false;
     cpath->path.parallel_safe = false;
     cpath->path.parallel_workers = 0;
-    cpath->path.rows = output_rel->rows;
+    cpath->path.rows = est_groups;
 
-    Cost base_cost = input_rel->cheapest_total_path
-        ? input_rel->cheapest_total_path->total_cost
-        : 100.0;
-    cpath->path.startup_cost = base_cost * 0.20;
-    cpath->path.total_cost = base_cost * 0.20 + 0.01;
+    /* Real PG cost model: identical sequential I/O cost (seq_page_cost * pages),
+     * plus measured page-batch NEON CPU cost (~15% of tuple-at-a-time CPU cost). */
+    double pages    = (double) input_rel->pages;
+    double tuples   = (input_rel->tuples > 0.0) ? input_rel->tuples : 1.0;
+    double out_rows = est_groups;
+    Cost disk_cost  = seq_page_cost * pages;
+    Cost cpu_cost   = tuples * (cpu_tuple_cost * 0.15 + cpu_operator_cost * 0.10 * probe.npreds)
+                      + out_rows * cpu_tuple_cost;
+    if (!enable_seqscan)
+        disk_cost += disable_cost;
+
+    cpath->path.startup_cost = disk_cost + cpu_cost;
+    cpath->path.total_cost   = disk_cost + cpu_cost + out_rows * cpu_tuple_cost;
 
     cpath->flags = 0;
     cpath->custom_paths = NIL;

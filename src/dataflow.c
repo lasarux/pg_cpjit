@@ -831,7 +831,23 @@ df_fuse_qual_ranges(DfGraph *g)
         }
         g->quals[out++] = g->quals[i];
     }
-    g->nquals = out;
+    /* Deduplicate identical fused/raw quals so each root qual is evaluated once */
+    int dedup = 0;
+    for (int i = 0; i < out; i++)
+    {
+        bool seen = false;
+        for (int j = 0; j < dedup; j++)
+        {
+            if (g->quals[j] == g->quals[i])
+            {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen)
+            g->quals[dedup++] = g->quals[i];
+    }
+    g->nquals = dedup;
 }
 
 /* ============================================================================

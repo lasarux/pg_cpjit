@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -370,6 +371,132 @@ def main():
         else:
             print(f"  [FAIL] explain_tier3_batch_neon:\n{bch_exp}")
             failed += 1
+
+        # 1d. Cost model guard: NEVER hijack index scans!
+        pg.psql(
+            "CREATE TABLE t_indexed (id int4 PRIMARY KEY, val int4 NOT NULL); "
+            "INSERT INTO t_indexed SELECT g, g * 3 FROM generate_series(1, 20000) g;"
+        )
+        pg.psql("VACUUM ANALYZE t_indexed;")
+        _, idx_exp, _ = pg.psql(
+            "SET pg_cpjit.batch_scan = on; EXPLAIN SELECT count(*) FROM t_indexed WHERE id = 42;"
+        )
+        if "Index" in idx_exp and "CpBatchAgg" not in idx_exp:
+            print("  [PASS] cost_model_no_index_hijack")
+            passed += 1
+        else:
+            print(f"  [FAIL] cost_model_no_index_hijack:\n{idx_exp}")
+            failed += 1
+
+        # 1e. work_mem bound: high-cardinality GROUP BY declines to PG spilling HashAgg/GroupAgg!
+        _, wm_exp, _ = pg.psql(
+            "SET work_mem = '64kB'; SET pg_cpjit.batch_scan = on; "
+            "EXPLAIN SELECT id, count(*), sum(val) FROM t_indexed GROUP BY id;"
+        )
+        _, wm_ref, _ = pg.psql(
+            "SET work_mem = '64kB'; SET jit = off; SET pg_cpjit.batch_scan = off; "
+            "SELECT count(*) FROM (SELECT id, sum(val) FROM t_indexed GROUP BY id) s;"
+        )
+        _, wm_t3, _ = pg.psql(
+            "SET work_mem = '64kB'; SET jit = on; SET pg_cpjit.batch_scan = on; "
+            "SELECT count(*) FROM (SELECT id, sum(val) FROM t_indexed GROUP BY id) s;"
+        )
+        if "CpBatchAgg" not in wm_exp and wm_ref == wm_t3:
+            print("  [PASS] work_mem_group_ht_cap")
+            passed += 1
+        else:
+            print(f"  [FAIL] work_mem_group_ht_cap:\n{wm_exp}\nREF={wm_ref} T3={wm_t3}")
+            failed += 1
+
+        # 1f. pg_stat_user_tables accounting check
+        _, st_before, _ = pg.psql(
+            "SELECT pg_stat_force_next_flush(); "
+            "SELECT coalesce(seq_scan, 0), coalesce(seq_tup_read, 0) FROM pg_stat_user_tables WHERE relname = 't_fixed';"
+        )
+        pg.psql("SET pg_cpjit.batch_scan = on; SELECT count(*), sum(a) FROM t_fixed;")
+        _, st_after, _ = pg.psql(
+            "SELECT pg_stat_force_next_flush(); "
+            "SELECT coalesce(seq_scan, 0), coalesce(seq_tup_read, 0) FROM pg_stat_user_tables WHERE relname = 't_fixed';"
+        )
+        sb = [int(x) for x in st_before.strip().splitlines()[-1].split("|")]
+        sa = [int(x) for x in st_after.strip().splitlines()[-1].split("|")]
+        if sa[0] >= sb[0] + 1 and sa[1] >= sb[1] + 2000:
+            print(f"  [PASS] pgstat_seq_scan_accounting (+{sa[0]-sb[0]} scan, +{sa[1]-sb[1]} rows)")
+            passed += 1
+        else:
+            print(f"  [FAIL] pgstat_seq_scan_accounting: before={sb} after={sa}")
+            failed += 1
+
+        # 1g. Two-session concurrent MVCC writer + mid-scan VACUUM invariant test
+        pg.psql(
+            "CREATE TABLE t_mvcc (id int4 NOT NULL, bal int4 NOT NULL, grp int4 NOT NULL); "
+            "INSERT INTO t_mvcc SELECT g, 100, g % 7 FROM generate_series(1, 2000) g;"
+        )
+        pg.psql("VACUUM ANALYZE t_mvcc;")
+        writer_err = []
+        stop_ev = threading.Event()
+
+        def mvcc_writer():
+            try:
+                for step in range(40):
+                    if stop_ev.is_set():
+                        break
+                    a = (step * 37) % 2000 + 1
+                    b = (step * 53 + 17) % 2000 + 1
+                    if a == b:
+                        b = (b % 2000) + 1
+                    pg.psql(
+                        f"BEGIN; "
+                        f"UPDATE t_mvcc SET bal = bal - 10 WHERE id = {a}; "
+                        f"UPDATE t_mvcc SET bal = bal + 10 WHERE id = {b}; "
+                        f"COMMIT;"
+                    )
+                    if step % 10 == 5:
+                        pg.psql("VACUUM t_mvcc;")
+            except Exception as e:
+                writer_err.append(str(e))
+
+        wt = threading.Thread(target=mvcc_writer)
+        wt.start()
+        mvcc_ok = True
+        mvcc_bad = None
+        for _ in range(30):
+            _, out, _ = pg.psql(
+                "SET pg_cpjit.batch_scan = on; SELECT count(*), sum(bal) FROM t_mvcc;"
+            )
+            if out.strip() != "2000|200000":
+                mvcc_ok = False
+                mvcc_bad = out.strip()
+                break
+        stop_ev.set()
+        wt.join(timeout=15)
+        if mvcc_ok and not writer_err:
+            print("  [PASS] concurrent_mvcc_writer_and_vacuum (30 snapshots == 2000|200000)")
+            passed += 1
+        else:
+            print(f"  [FAIL] concurrent_mvcc_writer_and_vacuum: bad={mvcc_bad} errs={writer_err}")
+            failed += 1
+
+        # 1h. PostgreSQL regression-style GROUP BY / aggregate edge cases
+        pg_reg_cases = [
+            ("pgreg_grouping_sets",
+             "SELECT grp, flag, count(*), sum(a) FROM t_fixed GROUP BY GROUPING SETS ((grp), (flag), ()) ORDER BY 1 NULLS FIRST, 2 NULLS FIRST"),
+            ("pgreg_rollup_cube",
+             "SELECT grp % 3, flag, count(*), sum(a) FROM t_fixed GROUP BY ROLLUP (grp % 3, flag) ORDER BY 1 NULLS FIRST, 2 NULLS FIRST"),
+            ("pgreg_agg_filter_distinct",
+             "SELECT count(*) FILTER (WHERE a > 0), count(DISTINCT grp), sum(a) FILTER (WHERE b < 0) FROM t_fixed"),
+            ("pgreg_nan_min_max_sum",
+             "SELECT count(*), min(x), max(x), sum(y) FROM t_special_f8"),
+        ]
+        for rname, rsql in pg_reg_cases:
+            _, rr, _ = pg.psql(f"SET jit = off; SET pg_cpjit.batch_scan = off; {rsql};")
+            _, rt3, _ = pg.psql(f"SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = on; {rsql};")
+            if rr == rt3:
+                print(f"  [PASS] {rname}")
+                passed += 1
+            else:
+                print(f"  [FAIL] {rname}\n    REF: {rr}\n    T3:  {rt3}")
+                failed += 1
 
         # 2. Prepared statement test (ParamExtern)
         prep_sql = (

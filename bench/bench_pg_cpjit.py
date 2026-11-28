@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """
-pg_cpjit — PostgreSQL 18.7 Honest Interleaved Benchmark Suite.
+pg_cpjit — Honest Interleaved Benchmark Suite (PostgreSQL 16–18).
 
-Compares PostgreSQL 18.7 stock interpreter (`jit = off`) vs. `pg_cpjit`
-(`jit = on`, `jit_above_cost = 0`, `jit_expressions = on`, `jit_tuple_deforming = on`)
-on an isolated local cluster across:
-  1. TPC-H Q6 (1M-row filter + float8 multiply + SUM)
-  2. TPC-H Q1 (1M-row filter + 7 aggregates + arithmetic + GROUP BY)
-  3. Heavy Expression Filter + Int4/Float8 Arithmetic (1M rows)
-  4. Wide-Table Deform + Multi-Column Aggregate (1M rows, 13 fixed-width cols)
-  5. Dynamic One-Shot OLTP (500 uncached queries in one session, jit_above_cost = 0)
-  6. pgbench -S (read-only OLTP point lookups, 4 clients, 8s)
+Compares across ALL relevant baselines on an isolated local cluster:
+  1. PG Interp (1-core):        jit = off, batch_scan = off, parallel = 0
+  2. PG Parallel (4 workers):   jit = off, batch_scan = off, parallel = 4
+  3. Tier 1+2 JIT (1-core):     jit = on,  jit_above_cost = 0, batch_scan = off
+  4. Tier 3 Page-Batch NEON:    jit = on,  jit_above_cost = 0, batch_scan = on
+  5. (Auto-detected on Linux):  PG llvmjit head-to-head crossover (100 -> 1M rows)
+  6. Dynamic One-Shot OLTP (500 uncached queries, jit_above_cost = 0)
+  7. pgbench -S (5 interleaved rounds, mean +/- stddev TPS)
 """
 import os
 import re
@@ -26,13 +25,24 @@ PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def find_pg_bin():
-    for c in ("/opt/homebrew/Cellar/postgresql@18/18.7/bin", "/opt/homebrew/opt/postgresql@18/bin"):
+    for c in (
+        "/opt/homebrew/Cellar/postgresql@18/18.7/bin",
+        "/opt/homebrew/opt/postgresql@18/bin",
+        "/usr/lib/postgresql/18/bin",
+        "/usr/lib/postgresql/17/bin",
+    ):
         if os.path.exists(os.path.join(c, "initdb")):
             return c
     p = shutil.which("initdb")
     if p:
         return os.path.dirname(p)
     raise RuntimeError("initdb not found")
+
+
+def has_llvmjit(pg_bin):
+    pg_config = os.path.join(pg_bin, "pg_config")
+    pkglibdir = subprocess.check_output([pg_config, "--pkglibdir"], text=True).strip()
+    return any(os.path.exists(os.path.join(pkglibdir, f"llvmjit.{ext}")) for ext in ("so", "dylib"))
 
 
 def find_free_port():
@@ -42,8 +52,10 @@ def find_free_port():
 
 
 class BenchCluster:
-    def __init__(self, pg_bin):
+    def __init__(self, pg_bin, jit_provider="pg_cpjit", preload=True):
         self.pg_bin = pg_bin
+        self.jit_provider = jit_provider
+        self.preload = preload
         self.port = find_free_port()
         self.tmpdir = tempfile.mkdtemp(prefix="pg_cpjit_bench_")
         self.pgdata = os.path.join(self.tmpdir, "data")
@@ -58,6 +70,7 @@ class BenchCluster:
              "--no-locale", "-E", "UTF8", "-U", "postgres"],
             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
         )
+        preload_line = "shared_preload_libraries = 'pg_cpjit'\n" if self.preload else ""
         with open(os.path.join(self.pgdata, "postgresql.conf"), "a") as f:
             f.write(
                 f"\nlisten_addresses = '127.0.0.1'\n"
@@ -65,13 +78,17 @@ class BenchCluster:
                 f"unix_socket_directories = '{self.tmpdir}'\n"
                 f"shared_buffers = '512MB'\n"
                 f"work_mem = '64MB'\n"
-                f"shared_preload_libraries = 'pg_cpjit'\n"
+                f"{preload_line}"
                 f"jit = on\n"
-                f"jit_provider = 'pg_cpjit'\n"
+                f"jit_provider = '{self.jit_provider}'\n"
                 f"jit_above_cost = 0\n"
                 f"jit_expressions = on\n"
                 f"jit_tuple_deforming = on\n"
+                f"max_parallel_workers = 8\n"
                 f"max_parallel_workers_per_gather = 0\n"
+                f"parallel_setup_cost = 0\n"
+                f"parallel_tuple_cost = 0\n"
+                f"min_parallel_table_scan_size = '0'\n"
                 f"checkpoint_timeout = '30min'\n"
             )
         subprocess.run(
@@ -197,9 +214,9 @@ def parse_explain(out):
     return exec_ms, jit_ms, fns
 
 
-def run_pgbench(pg_bin, port, jit_on, duration_sec=8):
+def run_pgbench(pg_bin, port, jit_on, duration_sec=5):
     env = os.environ.copy()
-    env["PGOPTIONS"] = "-c jit=on -c jit_above_cost=0" if jit_on else "-c jit=off"
+    env["PGOPTIONS"] = "-c jit=on -c jit_above_cost=0" if jit_on else "-c jit=off -c pg_cpjit.batch_scan=off"
     res = subprocess.run(
         [os.path.join(pg_bin, "pgbench"),
          "-h", "127.0.0.1", "-p", str(port), "-U", "postgres",
@@ -211,9 +228,45 @@ def run_pgbench(pg_bin, port, jit_on, duration_sec=8):
     return float(m_tps.group(1)), float(m_lat.group(1))
 
 
+def run_llvm_crossover(pg_bin):
+    print("\n=== Head-to-Head Crossover: Interp vs PG llvmjit vs pg_cpjit (jit_above_cost = 0) ===")
+    sizes = [100, 10000, 100000, 1000000]
+    q = (
+        "SELECT sum(l_extendedprice * l_discount) FROM bench_lineitem "
+        "WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01' "
+        "AND l_discount >= 0.05 AND l_discount <= 0.07 AND l_quantity < 24.0"
+    )
+    results = {s: {} for s in sizes}
+    for mode, prov, preload, set_sql in [
+        ("interp", "llvmjit", False, "SET jit = off;"),
+        ("llvmjit", "llvmjit", False, "SET jit = on; SET jit_above_cost = 0; SET jit_inline_above_cost = 0; SET jit_optimize_above_cost = 0;"),
+        ("cpjit_t2", "pg_cpjit", True, "SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = off;"),
+        ("cpjit_t3", "pg_cpjit", True, "SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = on;"),
+    ]:
+        with BenchCluster(pg_bin, jit_provider=prov, preload=preload) as pg:
+            for s in sizes:
+                pg.psql_script("DROP TABLE IF EXISTS bench_lineitem; " + SCHEMA_SQL.replace("1000000", str(s)))
+                parts = [f"{set_sql} EXPLAIN (ANALYZE) {q};" for _ in range(6)]
+                out = pg.psql_script("\n".join(parts))
+                execs, jits, _ = parse_explain(out)
+                med_e = statistics.median(execs[1:])
+                med_j = statistics.median(jits[1:]) if len(jits) > 1 else 0.0
+                results[s][mode] = (med_e, med_j)
+
+    print(f"{'Rows':>10s} {'Interp':>10s} {'llvmjit (JIT)':>18s} {'cpjit T2 (JIT)':>18s} {'cpjit T3':>10s}")
+    print("-" * 72)
+    for s in sizes:
+        ie, _ = results[s]["interp"]
+        le, lj = results[s]["llvmjit"]
+        t2e, t2j = results[s]["cpjit_t2"]
+        t3e, _ = results[s]["cpjit_t3"]
+        print(f"{s:10d} {ie:8.2f}ms {le:8.2f}ms ({lj:5.1f}ms) {t2e:8.2f}ms ({t2j*1000:4.0f}us) {t3e:8.2f}ms")
+
+
 def main():
     pg_bin = find_pg_bin()
-    print("=== pg_cpjit Benchmark Suite (PostgreSQL 18.7, macOS ARM64) ===\n")
+    llvm_avail = has_llvmjit(pg_bin)
+    print(f"=== pg_cpjit Benchmark Suite (llvmjit available: {llvm_avail}) ===\n")
 
     with BenchCluster(pg_bin) as pg:
         print("Loading 1,000,000-row bench_lineitem table & warming shared_buffers...")
@@ -221,37 +274,30 @@ def main():
         pg.psql_script(SCHEMA_SQL)
         print(f"Loaded & warmed in {time.perf_counter() - t0:.2f}s.\n")
 
-        # Interleaved analytical benchmarks in ONE warm backend session (1 warmup + 7 measured each)
         print("Running interleaved analytical benchmarks (median of 7 runs per mode)...")
-        print(f"{'Query':<32s} {'Interp':>9s} {'Tier2 JIT':>10s} {'T2 Spd':>7s} {'Tier3 NEON':>11s} {'T3 Spd':>8s} {'T2 JIT':>8s}")
-        print("-" * 92)
+        print(f"{'Query':<31s} {'1c Interp':>9s} {'4w Paral':>9s} {'Tier2 JIT':>10s} {'Tier3 NEON':>10s} {'vs 1c':>7s} {'vs 4w':>7s}")
+        print("-" * 90)
 
         for name, sql in ANALYTIC_QUERIES:
+            modes = [
+                "SET jit = off; SET pg_cpjit.batch_scan = off; SET max_parallel_workers_per_gather = 0;",
+                "SET jit = off; SET pg_cpjit.batch_scan = off; SET max_parallel_workers_per_gather = 4;",
+                "SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = off; SET max_parallel_workers_per_gather = 0;",
+                "SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = on; SET max_parallel_workers_per_gather = 0;",
+            ]
             parts = []
-            # 1 warmup each
-            parts.append(f"SET jit = off; SET pg_cpjit.batch_scan = off; EXPLAIN (ANALYZE) {sql};")
-            parts.append(f"SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = off; EXPLAIN (ANALYZE) {sql};")
-            parts.append(f"SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = on; EXPLAIN (ANALYZE) {sql};")
-            for _ in range(7):
-                parts.append(f"SET jit = off; SET pg_cpjit.batch_scan = off; EXPLAIN (ANALYZE) {sql};")
-                parts.append(f"SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = off; EXPLAIN (ANALYZE) {sql};")
-                parts.append(f"SET jit = on; SET jit_above_cost = 0; SET pg_cpjit.batch_scan = on; EXPLAIN (ANALYZE) {sql};")
+            for _ in range(8):  # 1 warmup + 7 measured
+                for m in modes:
+                    parts.append(f"{m} EXPLAIN (ANALYZE) {sql};")
             out = pg.psql_script("\n".join(parts))
-            execs, jits, fns = parse_explain(out)
-            # First 3 are warmups; remaining 21 cycle: 0=interp, 1=tier2, 2=tier3
-            interp_runs = execs[3::3]
-            t2_runs = execs[4::3]
-            t3_runs = execs[5::3]
-            jit_compile_us = [j * 1000.0 for j in jits[1:]]
-            med_interp = statistics.median(interp_runs)
-            med_t2 = statistics.median(t2_runs)
-            med_t3 = statistics.median(t3_runs)
-            med_comp_us = statistics.median(jit_compile_us) if jit_compile_us else 0.0
-            sp_t2 = med_interp / med_t2 if med_t2 > 0 else 0.0
-            sp_t3 = med_interp / med_t3 if med_t3 > 0 else 0.0
-            print(f"{name:<32s} {med_interp:7.2f}ms {med_t2:8.2f}ms {sp_t2:6.2f}x {med_t3:9.2f}ms {sp_t3:7.2f}x {med_comp_us:6.1f}us")
+            execs, _, _ = parse_explain(out)
+            r_1c = statistics.median(execs[4::4])
+            r_4w = statistics.median(execs[5::4])
+            r_t2 = statistics.median(execs[6::4])
+            r_t3 = statistics.median(execs[7::4])
+            print(f"{name:<31s} {r_1c:7.2f}ms {r_4w:7.2f}ms {r_t2:8.2f}ms {r_t3:8.2f}ms {r_1c/r_t3:6.2f}x {r_4w/r_t3:6.2f}x")
 
-        # Dynamic One-Shot OLTP (500 uncached queries in one session, jit_above_cost = 0)
+        # Dynamic One-Shot OLTP (500 uncached queries)
         print("\nInitializing pgbench (scale 5 = 500k accounts)...")
         subprocess.run(
             [os.path.join(pg_bin, "pgbench"),
@@ -260,15 +306,12 @@ def main():
             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
 
-        # Dynamic one-shot SQL (500 distinct queries with unique literal expressions)
         oltp_queries = [
             f"EXPLAIN (ANALYZE) SELECT aid, abalance + {i} * 2 FROM pgbench_accounts WHERE aid = {(i * 997) % 500000 + 1} AND abalance > -999999;"
             for i in range(1, 501)
         ]
-        # Warmup
         pg.psql_script("SET jit = on; SET jit_above_cost = 0; " + oltp_queries[0])
-
-        out_off = pg.psql_script("SET jit = off;\n" + "\n".join(oltp_queries))
+        out_off = pg.psql_script("SET jit = off; SET pg_cpjit.batch_scan = off;\n" + "\n".join(oltp_queries))
         out_on = pg.psql_script("SET jit = on; SET jit_above_cost = 0;\n" + "\n".join(oltp_queries))
         exec_off, _, _ = parse_explain(out_off)
         exec_on, jit_on_ms, fns_on = parse_explain(out_on)
@@ -280,15 +323,25 @@ def main():
         print(f"  Interpreter median exec:    {med_off_us:7.1f} us/query")
         print(f"  pg_cpjit median exec:       {med_on_us:7.1f} us/query")
         print(f"  pg_cpjit compile time:      {med_jit_us:7.1f} us median, {p99_jit_us:7.1f} us p99 ({fns_on[0] if fns_on else 0} funcs/query)")
-        print(f"  (Compare: LLVM JIT typically adds 15,000–80,000 us per uncached OLTP query!)")
 
-        # pgbench -S (read-only OLTP, 4 clients, 8s)
-        print("\n=== pgbench -S (4 clients, 8s, read-only OLTP) ===")
-        tps_off, lat_off = run_pgbench(pg_bin, pg.port, jit_on=False, duration_sec=8)
-        tps_on, lat_on = run_pgbench(pg_bin, pg.port, jit_on=True, duration_sec=8)
-        ratio = (tps_on / tps_off) * 100.0
-        print(f"  jit = off:                  {tps_off:9.1f} TPS  (avg latency {lat_off:.3f} ms)")
-        print(f"  pg_cpjit (above_cost = 0):  {tps_on:9.1f} TPS  (avg latency {lat_on:.3f} ms, {ratio:.1f}% of interp)")
+        # 5 interleaved rounds of pgbench -S for mean +/- stddev
+        print("\n=== pgbench -S (4 clients, 5 interleaved x 5s rounds) ===")
+        off_tps, on_tps = [], []
+        for _ in range(5):
+            t_off, _ = run_pgbench(pg_bin, pg.port, jit_on=False, duration_sec=5)
+            t_on, _  = run_pgbench(pg_bin, pg.port, jit_on=True,  duration_sec=5)
+            off_tps.append(t_off)
+            on_tps.append(t_on)
+        m_off, s_off = statistics.mean(off_tps), statistics.stdev(off_tps)
+        m_on, s_on   = statistics.mean(on_tps),  statistics.stdev(on_tps)
+        delta_pct = ((m_on - m_off) / m_off) * 100.0
+        print(f"  jit = off:                  {m_off:8.1f} +/- {s_off:6.1f} TPS")
+        print(f"  pg_cpjit (above_cost = 0):  {m_on:8.1f} +/- {s_on:6.1f} TPS  ({delta_pct:+.1f}%)")
+
+    if llvm_avail:
+        run_llvm_crossover(pg_bin)
+    else:
+        print("\n[Note] llvmjit not installed on this PostgreSQL build; run via Dockerfile for head-to-head llvmjit crossover.")
 
 
 if __name__ == "__main__":

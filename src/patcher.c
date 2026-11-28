@@ -656,11 +656,12 @@ cpjit_compile_expr_impl(CpJitContext *ctx, ExprState *state)
         pfree(plans);
 
     /* Install Tier 1 Copy-and-Patch function first, then attempt Tier 2 FPGA
-     * Dataflow upgrade (using Tier 1 `code` as its zero-cost atomic fallback!). */
+     * Dataflow upgrade for non-trivial expressions (skipping tiny <=4-step OLTP ops). */
     state->evalfunc = (ExprStateEvalFunc) code;
     state->evalfunc_private = ctx;
 
-    cpjit_try_compile_dataflow(ctx, state, code);
+    if (nsteps >= 5)
+        cpjit_try_compile_dataflow(ctx, state, code);
 
     INSTR_TIME_SET_CURRENT(t_end);
     ctx->base.instr.created_functions++;

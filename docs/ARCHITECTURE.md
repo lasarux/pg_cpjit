@@ -129,9 +129,13 @@ Even with optimal expression codegen, PostgreSQL's `jit_provider` hook executes 
 
 1. **Planner Hook (`create_upper_paths_hook` at `UPPERREL_GROUP_AGG`)**:
    - Registered in `_PG_init()` (via `shared_preload_libraries = 'pg_cpjit'` or `LOAD 'pg_cpjit'`), controlled at runtime by GUC `pg_cpjit.batch_scan` (`on`/`off`).
-   - Matches single-table plain heap scans (`relkind == RELKIND_RELATION`, `relam == HEAP_TABLE_AM_OID`, no RLS, no `HAVING`/grouping sets/SRFs) with supported `WHERE` predicates, bare-`Var` `GROUP BY` keys (0–4 cols), and `COUNT`/`SUM(int4/float8)`/`AVG(float8)`/`MIN`/`MAX` aggregates.
+   - Fast-exits immediately on non-aggregate OLTP queries (`!parse->hasAggs && parse->groupClause == NIL`).
+   - **Never hijacks index plans**: requires `input_rel->cheapest_total_path->pathtype == T_SeqScan` and uses PostgreSQL's real sequential I/O cost (`seq_page_cost * input_rel->pages`) plus measured batch CPU cost (`tuples * (cpu_tuple_cost * 0.15 + cpu_operator_cost * 0.10 * npreds)`).
+   - **Respects `work_mem`**: estimates group cardinality via `estimate_num_groups()` and declines high-cardinality `GROUP BY` queries whose hash table would exceed `work_mem`, plus enforces a hard runtime `work_mem` bound in `cb_ht_grow()`.
+   - Matches single-table plain heap scans (`relkind == RELKIND_RELATION`, `relam == HEAP_TABLE_AM_OID`, no RLS, no `HAVING`/grouping sets/SRFs) with bare-`Var` `GROUP BY` keys (0–4 cols, tracked with per-group `null_mask` for `NULL` group keys) and `COUNT`/`SUM(int4/float8)`/`AVG(float8)`/`MIN`/`MAX` aggregates.
    - Extracts bare `Var`s and `Aggref`s via `pull_var_clause()` into `custom_scan_tlist`, letting PostgreSQL's `setrefs.c` wire `ORDER BY`, `LIMIT`, and outer expressions (e.g., `round(sum(...)::numeric, 4)`) automatically.
-2. **Page-at-a-Time MVCC-Safe Heap Scanning**:
+2. **Page-at-a-Time MVCC-Safe Heap Scanning & Stats Accounting**:
+   - Calls `pgstat_count_heap_scan(rel)`, updates `tuples_returned` per page, and updates `ps.instrument->nfiltered1` so `pg_stat_user_tables` and `EXPLAIN (ANALYZE)` remain accurate.
    - Reads 8 KB heap pages sequentially via `ReadBufferExtended(..., BAS_BULKREAD)` + `LockBuffer(buf, BUFFER_LOCK_SHARE)`.
    - Uses `PageIsAllVisible(page)` on clean MVCC pages (`snapshot_type == SNAPSHOT_MVCC && !takenDuringRecovery`) to skip per-tuple visibility checks, and falls back to exact `HeapTupleSatisfiesVisibility(&loctup, snapshot, buf)` on every dirty/unvacuumed page.
    - Collects up to `MaxHeapTuplesPerPage` visible `!HEAP_HASNULL` raw tuple pointers into an L1-resident batch (`ptrs[0..nbatch-1]`), routing any individual `HEAP_HASNULL` or short tuple to exact `heap_deform_tuple()` scalar evaluation.
