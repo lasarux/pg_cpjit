@@ -2443,24 +2443,15 @@ cb_accum_page(CpBatchScanState *st, const uint8_t *const *ptrs,
                 case CAGG_SUM_F64:
                 case CAGG_AVG_F64:
                 {
+                    /* The interpreter adds one row at a time in physical row
+                     * order.  Lane-pairwise SIMD summation reorders those adds
+                     * and changes the rounding; `sum(float8)` must stay
+                     * bit-exact against the interpreter, so accumulate in row
+                     * order here even though the expression itself above was
+                     * vectorized. */
                     const double *v = agg_bufs[as->val_node].f64;
                     double sum = acc->has_val ? acc->f64_val : 0.0;
-                    int i = 0;
-#if CPJIT_HAVE_NEON
-                    float64x2_t vsum = vdupq_n_f64(0.0);
-                    for (; i + 2 <= nsel; i += 2)
-                        vsum = vaddq_f64(vsum, vld1q_f64(v + i));
-                    sum += vgetq_lane_f64(vsum, 0) + vgetq_lane_f64(vsum, 1);
-#endif
-#if CPJIT_HAVE_X86SIMD
-                    if (cb_simd_level)
-                    {
-                        double xpart = 0.0;
-                        i = cb_sum_f64_x86(v, nsel, &xpart);
-                        sum += xpart;
-                    }
-#endif
-                    for (; i < nsel; i++)
+                    for (int i = 0; i < nsel; i++)
                         sum += v[i];
                     if (__builtin_expect(isinf(sum), 0))
                         cb_err_f8_ovf();

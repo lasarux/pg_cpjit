@@ -58,6 +58,7 @@ make
 make install      # installs pg_cpjit.so into $(pg_config --pkglibdir)
 make test         # 42 live PostgreSQL differential + MVCC + cost-model tests
 make fuzz         # 200 randomized differential fuzz queries
+make fuzz-prepared # prepared-statements fuzz (covers the compiled-code cache path)
 make bench        # analytical + llvmjit crossover + pgbench (needs llvmjit installed)
 ```
 

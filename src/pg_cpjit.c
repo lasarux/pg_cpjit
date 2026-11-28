@@ -8,6 +8,7 @@
 #include "postgres.h"
 #include "fmgr.h"
 #include "jit/jit.h"
+#include "executor/execExpr.h"
 #include "nodes/execnodes.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
@@ -39,6 +40,24 @@ typedef struct CpCodeCacheEntry
     size_t    fb_off;       /* tier1-fallback literal slot in the copy */
     bool      valid;
 } CpCodeCacheEntry;
+
+/*
+ * Stable cold fallback for cached Tier 2 copies.
+ *
+ * The fallback target must stay live for the lifetime of the cached bytes, so
+ * it cannot be that execution's Tier 1 function (freed with its JitContext).
+ * This C function has the same ABI as ExprStateEvalFunc -- the x86-64 entry
+ * convention is exactly (rdi=state, rsi=econtext, rdx=isNull) -- and simply
+ * swaps the evaluator to PostgreSQL's interpreter for the current execution.
+ * On ARM64 the emitter's trampoline passes (x0=state, x1=econtext, x2=isNull)
+ * before branching here, which matches the AAPCS64 equivalent.
+ */
+static Datum
+cpjit_interp_fallback(ExprState *state, ExprContext *econtext, bool *isNull)
+{
+    ExecReadyInterpretedExpr(state);
+    return state->evalfunc(state, econtext, isNull);
+}
 
 static CpCodeCacheEntry cp_code_cache[CPJIT_CODE_CACHE_MAX];
 static int             cp_code_cache_next = 0;
@@ -79,7 +98,17 @@ cpjit_cache_insert(uint64_t key, ExprStateEvalFunc fn, size_t nbytes,
         return;
     cpjit_mem_write_enable(p, nbytes);
     memcpy(p, (const void *) fn, nbytes);
+    /* Re-point the cached copy's fallback literal at the stable C fallback.
+     * Patching here keeps the non-cached path (Tier 1 as cold fallback)
+     * untouched. */
+    if (fb_off + 8 <= nbytes)
+    {
+        uintptr_t fb = (uintptr_t) cpjit_interp_fallback;
+        memcpy(p + fb_off, &fb, 8);
+    }
     cpjit_mem_exec_enable(p, nbytes);
+    elog(DEBUG1, "[cpjit] code_cache insert key=%llu bytes=%zu fb_off=%zu",
+         (unsigned long long) key, nbytes, fb_off);
     cp_code_cache[slot].key = key;
     cp_code_cache[slot].code = p;
     cp_code_cache[slot].nbytes = nbytes;
@@ -194,29 +223,20 @@ cpjit_compile_expr(ExprState *state)
         CpCodeCacheEntry *ent = cpjit_cache_lookup(key);
         if (ent)
         {
-            /* Compile Tier 1 fresh: the cached Tier 2 code embeds a pointer
-             * to that execution's fallback, which must point at live code. */
-            ctx->reuse_tier2 = true;
-            bool ok = cpjit_compile_expr_impl(ctx, state);
-            ctx->reuse_tier2 = false;
-            if (!ok)
-                return false;
-
+            /* The cached bytes are safe to share across executions: every
+             * literal is either a global constant or the stable interpreter
+             * fallback patched in at insert time, and the code derives all
+             * per-execution state from (state, econtext) at runtime. */
             uint8_t *p = cpjit_mem_alloc(&ctx->mem, ent->nbytes);
             if (!p)
-                return true;                /* keep the fresh Tier 1 function */
+                return cpjit_compile_expr_impl(ctx, state); /* no room: compile fresh */
             cpjit_mem_write_enable(p, ent->nbytes);
             memcpy(p, ent->code, ent->nbytes);
-            if (ent->fb_off + 8 <= ent->nbytes)
-            {
-                uintptr_t tier1 = (uintptr_t) state->evalfunc;
-                memcpy(p + ent->fb_off, &tier1, 8);
-            }
             cpjit_mem_exec_enable(p, ent->nbytes);
             state->evalfunc = (ExprStateEvalFunc) p;
             state->evalfunc_private = ctx;
-            ctx->tier2_installed = true;
-            ctx->tier2_bytes = ent->nbytes;
+            elog(DEBUG1, "[cpjit] code_cache hit key=%llu bytes=%zu fb_off=%zu",
+                 (unsigned long long) key, ent->nbytes, ent->fb_off);
             return true;
         }
     }

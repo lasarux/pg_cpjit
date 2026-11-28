@@ -84,7 +84,7 @@ Tried and **reverted**: cross-page batching (holding up to 4 pinned pages so `cb
 
 ### Compiled-code cache (`pg_cpjit.code_cache`)
 
-Because PG 18 rebuilds `ExprState` on every executor start, the provider now caches compiled Tier 2 functions in a backend-local pool (256 entries, round-robin). On a cache hit Tier 1 is still compiled fresh — its code is the cold-fallback target — and the cached Tier 2 copy has its fallback literal re-pointed to that fresh Tier 1 function. This keeps the fallback safe while skipping Tier 2 emission.
+Because PG 18 rebuilds `ExprState` on every executor start, the provider now caches compiled Tier 2 functions in a backend-local pool (256 entries, round-robin). The cached copy's fallback literal is re-pointed at insert time to a **stable C interpreter fallback** (`cpjit_interp_fallback`, which swaps the evaluator to PostgreSQL's own interpreter for that execution) whose address lives in the extension `.so` and is therefore valid for the backend's lifetime. A cache hit then needs no compilation at all: the shared bytes are copied into the fresh execution's slab and installed. This keeps the cold path safe while skipping both Tier 1 and Tier 2 emission.
 
 | Workload | Cache off | Cache on | Delta |
 |---|---:|---:|---:|
@@ -93,6 +93,14 @@ Because PG 18 rebuilds `ExprState` on every executor start, the provider now cac
 | TPC-H Q6, 1/4/8 clients | 66.8 / 243.0 / 409.6 TPS | 67.3 / 244.1 / 410.1 TPS | within noise |
 
 `EXPLAIN ANALYZE` on a repeated prepared statement confirms the mechanism: JIT functions drop from 3 to 2 on the second execution with the cache on, and stay at 3 with it off. The TPS gain is small because Tier 1 still has to be compiled, and because on scan-heavy queries the per-row work dominates compile cost.
+
+### Prepared-statement fuzz gate (`make fuzz-prepared`)
+
+The regular fuzzer uses ad-hoc SQL, so the cache-hit path was never exercised. `tests/fuzz_diff_prepared.py` runs every generated query as `PREPARE` + 6 `EXECUTE`s in one backend (one cold compile, then cache hits) and asserts byte-for-byte identity across: interpreter (`jit=off`), Tier 1+2 with cache on and off, and Tier 3. It also counts `[cpjit] code_cache hit` messages (`client_min_messages = debug1`) and fails the run if no hits occurred — a gate that claims to cover a path must observe the path.
+
+Writing this gate immediately caught two real bugs:
+- **Tier 3 `sum(float8)` was not bit-exact.** Lane-pairwise SIMD summation reorders the additions and changes the last rounding digit versus the interpreter. `tests/fuzz_diff_prepared.py` surfaced `…36.774` vs `…36.775` on one random table. Fix: accumulate `SUM_F64`/`AVG_F64` strictly in physical row order while keeping the *expression* itself vectorized.
+- **A stale `src/patcher.c` (accidental `git checkout` to a pre-launch commit) silently produced empty result sets on cache hits** — a reminder to always diff the working tree against the intended baseline before trusting a benchmark.
 
 ---
 
