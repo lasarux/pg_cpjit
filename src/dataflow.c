@@ -1,5 +1,5 @@
 /* ============================================================================
- * pg_cpjit — Tier 2 FPGA-Inspired Dataflow DAG Compiler (ARM64)
+ * pg_cpjit — Tier 2 FPGA-Inspired Dataflow DAG Compiler (ARM64 / x86-64)
  *
  * Implements:
  *   1. Wire-Routed Dataflow Netlist + Hash-Consing CSE (zero RAM mailboxes)
@@ -23,200 +23,15 @@
 #include <stdint.h>
 #include <string.h>
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-
-/* ============================================================================
- * ARM64 Condition Codes & Bit-Exact Instruction Encoders
- * ============================================================================ */
-#define COND_EQ 0x0
-#define COND_NE 0x1
-#define COND_HS 0x2  /* unsigned >= */
-#define COND_LO 0x3  /* unsigned <  */
-#define COND_MI 0x4
-#define COND_PL 0x5
-#define COND_VS 0x6  /* overflow / float unordered (NaN) */
-#define COND_VC 0x7
-#define COND_HI 0x8  /* unsigned >  */
-#define COND_LS 0x9  /* unsigned <= */
-#define COND_GE 0xA  /* signed >=   */
-#define COND_LT 0xB  /* signed <    */
-#define COND_GT 0xC  /* signed >    */
-#define COND_LE 0xD  /* signed <=   */
-
-#define DF_MAX_CODE_WORDS  512
+/*
+ * Netlist capacity constants (shared between the ARM64 and x86-64 lanes)
+ */
 #define DF_MAX_LITERALS    96
-#define DF_MAX_FIXUPS      128
 #define DF_MAX_NODES       128
 #define DF_MAX_WIRES       256
 #define DF_MAX_QUALS       32
 #define DF_MAX_AGGS        16
 #define DF_MAX_COLS        64
-
-typedef enum DfFixupKind
-{
-    FX_B26_FALLBACK = 0,
-    FX_BCOND_FALLBACK,
-    FX_CBZ64_FALLBACK,
-    FX_CBNZ64_FALLBACK,
-    FX_CBZ32_FALLBACK,
-    FX_CBNZ32_FALLBACK,
-    FX_BCOND_FAIL,
-    FX_LIT_X,
-    FX_LIT_D
-} DfFixupKind;
-
-typedef struct DfFixup
-{
-    uint16_t    word_idx;
-    DfFixupKind kind;
-    uint16_t    aux; /* cond for BCOND, literal index for FX_LIT_* */
-} DfFixup;
-
-typedef struct DfAsm
-{
-    uint32_t code[DF_MAX_CODE_WORDS];
-    int      ncode;
-    uint64_t lits[DF_MAX_LITERALS];
-    int      nlits;
-    DfFixup  fixups[DF_MAX_FIXUPS];
-    int      nfixups;
-    bool     overflow;
-} DfAsm;
-
-static inline void
-a_emit(DfAsm *a, uint32_t insn)
-{
-    if (a->ncode < DF_MAX_CODE_WORDS)
-        a->code[a->ncode++] = insn;
-    else
-        a->overflow = true;
-}
-
-static inline int
-a_add_lit(DfAsm *a, uint64_t val)
-{
-    for (int i = 0; i < a->nlits; i++)
-        if (a->lits[i] == val)
-            return i;
-    if (a->nlits >= DF_MAX_LITERALS)
-    {
-        a->overflow = true;
-        return 0;
-    }
-    a->lits[a->nlits] = val;
-    return a->nlits++;
-}
-
-static inline void
-a_add_fixup(DfAsm *a, int word_idx, DfFixupKind kind, uint16_t aux)
-{
-    if (a->nfixups < DF_MAX_FIXUPS)
-    {
-        a->fixups[a->nfixups].word_idx = (uint16_t) word_idx;
-        a->fixups[a->nfixups].kind = kind;
-        a->fixups[a->nfixups].aux = aux;
-        a->nfixups++;
-    }
-    else
-        a->overflow = true;
-}
-
-/* Load/store helpers */
-static inline void a_ldr_x(DfAsm *a, int rt, int rn, uint32_t off) { a_emit(a, 0xF9400000U | (((off >> 3) & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
-static inline void a_str_x(DfAsm *a, int rt, int rn, uint32_t off) { a_emit(a, 0xF9000000U | (((off >> 3) & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
-static inline void a_ldr_w(DfAsm *a, int rt, int rn, uint32_t off) { a_emit(a, 0xB9400000U | (((off >> 2) & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
-static inline void a_ldrh(DfAsm *a, int rt, int rn, uint32_t off)  { a_emit(a, 0x79400000U | (((off >> 1) & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
-static inline void a_ldrsh(DfAsm *a, int rt, int rn, uint32_t off) { a_emit(a, 0x79C00000U | (((off >> 1) & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
-static inline void a_ldrb(DfAsm *a, int rt, int rn, uint32_t off)  { a_emit(a, 0x39400000U | ((off & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
-static inline void a_ldrsb(DfAsm *a, int rt, int rn, uint32_t off) { a_emit(a, 0x39C00000U | ((off & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
-static inline void a_strb(DfAsm *a, int rt, int rn, uint32_t off)  { a_emit(a, 0x39000000U | ((off & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
-static inline void a_ldr_d(DfAsm *a, int dt, int rn, uint32_t off) { a_emit(a, 0xFD400000U | (((off >> 3) & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) dt); }
-static inline void a_str_d(DfAsm *a, int dt, int rn, uint32_t off) { a_emit(a, 0xFD000000U | (((off >> 3) & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) dt); }
-
-static inline void a_ldr_lit_x(DfAsm *a, int rt, uint64_t val)
-{
-    int lit = a_add_lit(a, val);
-    a_add_fixup(a, a->ncode, FX_LIT_X, (uint16_t) lit);
-    a_emit(a, 0x58000000U | (uint32_t) rt);
-}
-
-static inline void a_ldr_lit_d(DfAsm *a, int dt, uint64_t bits)
-{
-    int lit = a_add_lit(a, bits);
-    a_add_fixup(a, a->ncode, FX_LIT_D, (uint16_t) lit);
-    a_emit(a, 0x5C000000U | (uint32_t) dt);
-}
-
-static inline void a_movz_x(DfAsm *a, int rd, uint16_t imm16, int hw)
-{
-    a_emit(a, 0xD2800000U | ((uint32_t) hw << 21) | ((uint32_t) imm16 << 5) | (uint32_t) rd);
-}
-
-static inline void a_movz_w(DfAsm *a, int rd, uint16_t imm16)
-{
-    a_emit(a, 0x52800000U | ((uint32_t) imm16 << 5) | (uint32_t) rd);
-}
-
-static inline void a_load_imm64(DfAsm *a, int rd, uint64_t val)
-{
-    if (val <= 0xFFFFULL)
-        a_movz_x(a, rd, (uint16_t) val, 0);
-    else if ((val & ~0xFFFF000000000000ULL) == 0)
-        a_movz_x(a, rd, (uint16_t)(val >> 48), 3);
-    else
-        a_ldr_lit_x(a, rd, val);
-}
-
-static inline void a_load_imm32(DfAsm *a, int rd, int32_t val)
-{
-    uint32_t u = (uint32_t) val;
-    if (u <= 0xFFFFU)
-        a_movz_w(a, rd, (uint16_t) u);
-    else
-        a_ldr_lit_x(a, rd, (uint64_t) u);
-}
-
-/* ALU & FP helpers */
-static inline void a_add_x(DfAsm *a, int rd, int rn, int rm)      { a_emit(a, 0x8B000000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_adds_w(DfAsm *a, int rd, int rn, int rm)     { a_emit(a, 0x2B000000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_subs_w(DfAsm *a, int rd, int rn, int rm)     { a_emit(a, 0x6B000000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_sub_w(DfAsm *a, int rd, int rn, int rm)      { a_emit(a, 0x4B000000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_adds_x(DfAsm *a, int rd, int rn, int rm)     { a_emit(a, 0xAB000000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_adds_x_imm(DfAsm *a, int rd, int rn, uint32_t imm12) { a_emit(a, 0xB1000000U | ((imm12 & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_adds_x_sxtw(DfAsm *a, int rd, int rn, int rm){ a_emit(a, 0xAB20C000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_subs_x(DfAsm *a, int rd, int rn, int rm)     { a_emit(a, 0xEB000000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_cmp_w(DfAsm *a, int rn, int rm)              { a_emit(a, 0x6B00001FU | ((uint32_t) rm << 16) | ((uint32_t) rn << 5)); }
-static inline void a_cmp_w_imm(DfAsm *a, int rn, uint32_t imm12)  { a_emit(a, 0x7100001FU | ((imm12 & 0xFFFU) << 10) | ((uint32_t) rn << 5)); }
-static inline void a_cmp_x(DfAsm *a, int rn, int rm)              { a_emit(a, 0xEB00001FU | ((uint32_t) rm << 16) | ((uint32_t) rn << 5)); }
-static inline void a_cmp_x_sxtw(DfAsm *a, int rn, int rm)         { a_emit(a, 0xEB20C01FU | ((uint32_t) rm << 16) | ((uint32_t) rn << 5)); }
-static inline void a_sxtw(DfAsm *a, int rd, int rn)               { a_emit(a, 0x93407C00U | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_smull(DfAsm *a, int rd, int rn, int rm)      { a_emit(a, 0x9B207C00U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_mul_x(DfAsm *a, int rd, int rn, int rm)      { a_emit(a, 0x9B007C00U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_smulh(DfAsm *a, int rd, int rn, int rm)      { a_emit(a, 0x9B407C00U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_asr63_x(DfAsm *a, int rd, int rn)            { a_emit(a, 0x937FFC00U | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_and_x(DfAsm *a, int rd, int rn, int rm)      { a_emit(a, 0x8A000000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_and_w_7ff(DfAsm *a, int rd, int rn)          { a_emit(a, 0x12002800U | ((uint32_t) rn << 5) | (uint32_t) rd); }
-static inline void a_tst_w_1(DfAsm *a, int rn)                    { a_emit(a, 0x7200001FU | ((uint32_t) rn << 5)); }
-static inline void a_tst_w_3(DfAsm *a, int rn)                    { a_emit(a, 0x7200041FU | ((uint32_t) rn << 5)); }
-static inline void a_fadd_d(DfAsm *a, int dd, int dn, int dm)     { a_emit(a, 0x1E602800U | ((uint32_t) dm << 16) | ((uint32_t) dn << 5) | (uint32_t) dd); }
-static inline void a_fsub_d(DfAsm *a, int dd, int dn, int dm)     { a_emit(a, 0x1E603800U | ((uint32_t) dm << 16) | ((uint32_t) dn << 5) | (uint32_t) dd); }
-static inline void a_fmul_d(DfAsm *a, int dd, int dn, int dm)     { a_emit(a, 0x1E600800U | ((uint32_t) dm << 16) | ((uint32_t) dn << 5) | (uint32_t) dd); }
-static inline void a_fdiv_d(DfAsm *a, int dd, int dn, int dm)     { a_emit(a, 0x1E601800U | ((uint32_t) dm << 16) | ((uint32_t) dn << 5) | (uint32_t) dd); }
-static inline void a_fcmp_d(DfAsm *a, int dn, int dm)             { a_emit(a, 0x1E602000U | ((uint32_t) dm << 16) | ((uint32_t) dn << 5)); }
-static inline void a_fcmp_d_zero(DfAsm *a, int dn)                { a_emit(a, 0x1E602008U | ((uint32_t) dn << 5)); }
-static inline void a_fccmp_d(DfAsm *a, int dn, int dm, int nzcv, int cond) { a_emit(a, 0x1E600400U | ((uint32_t) dm << 16) | ((uint32_t) cond << 12) | ((uint32_t) dn << 5) | ((uint32_t) nzcv & 0xFU)); }
-static inline void a_fmov_x_d(DfAsm *a, int xd, int dn)           { a_emit(a, 0x9E660000U | ((uint32_t) dn << 5) | (uint32_t) xd); }
-static inline void a_ret(DfAsm *a)                                { a_emit(a, 0xD65F03C0U); }
-
-/* Branch-to-fixup helpers */
-static inline void a_bcond_fallback(DfAsm *a, int cond) { a_add_fixup(a, a->ncode, FX_BCOND_FALLBACK, (uint16_t) cond); a_emit(a, 0x54000000U | (uint32_t) cond); }
-static inline void a_cbz_x_fallback(DfAsm *a, int rn)   { a_add_fixup(a, a->ncode, FX_CBZ64_FALLBACK, 0); a_emit(a, 0xB4000000U | (uint32_t) rn); }
-static inline void a_cbnz_w_fallback(DfAsm *a, int rn)  { a_add_fixup(a, a->ncode, FX_CBNZ32_FALLBACK, 0); a_emit(a, 0x35000000U | (uint32_t) rn); }
-static inline void a_bcond_fail(DfAsm *a, int cond)     { a_add_fixup(a, a->ncode, FX_BCOND_FAIL, (uint16_t) cond); a_emit(a, 0x54000000U | (uint32_t) cond); }
-
-/* ============================================================================
- * Dataflow Netlist IR
- * ============================================================================ */
 typedef enum DfSlotSrc
 {
     DF_SLOT_NONE = 0,
@@ -850,24 +665,6 @@ df_fuse_qual_ranges(DfGraph *g)
     g->nquals = dedup;
 }
 
-/* ============================================================================
- * Register Pool (100% Caller-Saved -> ZERO Stack Frame / Spills!)
- *   x0=state, x1=econtext, x2=isNull (NEVER clobbered!)
- *   x3=tp, x4=pergroups_base (agg), x5=infmask (0x7FF0000000000000)
- *   x6..x13 = 8 GPR wire regs; x14, x15 = GPR scratch temps
- *   d0..d7, d16..d27 = 20 FP wire/acc regs; d28=1.0 (avg), d29..d31 = FP scratch
- * ============================================================================ */
-#define REG_TP      3
-#define REG_PG      4
-#define REG_INFMASK 5
-#define REG_TMP0    14
-#define REG_TMP1    15
-
-#define FREG_ONE    28
-#define FREG_TMP0   29
-#define FREG_TMP1   30
-#define FREG_TMP2   31
-
 typedef struct DfRegPool
 {
     uint32_t gpr_free; /* bitmask of free regs in 6..13 */
@@ -876,10 +673,10 @@ typedef struct DfRegPool
 } DfRegPool;
 
 static void
-rp_init(DfRegPool *rp)
+rp_init(DfRegPool *rp, uint32_t gpr_mask, uint32_t fpr_mask)
 {
-    rp->gpr_free = 0x00003FC0U; /* bits 6..13 */
-    rp->fpr_free = 0x0FFF00FFU; /* bits 0..7 and 16..27 */
+    rp->gpr_free = gpr_mask;
+    rp->fpr_free = fpr_mask;
     rp->oom = false;
 }
 
@@ -981,6 +778,212 @@ df_release_use(DfGraph *g, DfRegPool *rp, int16_t nid)
             rp_free_reg(rp, n->is_fp, n->reg);
     }
 }
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+
+/* ============================================================================
+ * ARM64 Condition Codes & Bit-Exact Instruction Encoders
+ * ============================================================================ */
+#define COND_EQ 0x0
+#define COND_NE 0x1
+#define COND_HS 0x2  /* unsigned >= */
+#define COND_LO 0x3  /* unsigned <  */
+#define COND_MI 0x4
+#define COND_PL 0x5
+#define COND_VS 0x6  /* overflow / float unordered (NaN) */
+#define COND_VC 0x7
+#define COND_HI 0x8  /* unsigned >  */
+#define COND_LS 0x9  /* unsigned <= */
+#define COND_GE 0xA  /* signed >=   */
+#define COND_LT 0xB  /* signed <    */
+#define COND_GT 0xC  /* signed >    */
+#define COND_LE 0xD  /* signed <=   */
+
+#define DF_MAX_CODE_WORDS  512
+#define DF_MAX_FIXUPS      128
+
+typedef enum DfFixupKind
+{
+    FX_B26_FALLBACK = 0,
+    FX_BCOND_FALLBACK,
+    FX_CBZ64_FALLBACK,
+    FX_CBNZ64_FALLBACK,
+    FX_CBZ32_FALLBACK,
+    FX_CBNZ32_FALLBACK,
+    FX_BCOND_FAIL,
+    FX_LIT_X,
+    FX_LIT_D
+} DfFixupKind;
+
+typedef struct DfFixup
+{
+    uint16_t    word_idx;
+    DfFixupKind kind;
+    uint16_t    aux; /* cond for BCOND, literal index for FX_LIT_* */
+} DfFixup;
+
+typedef struct DfAsm
+{
+    uint32_t code[DF_MAX_CODE_WORDS];
+    int      ncode;
+    uint64_t lits[DF_MAX_LITERALS];
+    int      nlits;
+    DfFixup  fixups[DF_MAX_FIXUPS];
+    int      nfixups;
+    bool     overflow;
+} DfAsm;
+
+static inline void
+a_emit(DfAsm *a, uint32_t insn)
+{
+    if (a->ncode < DF_MAX_CODE_WORDS)
+        a->code[a->ncode++] = insn;
+    else
+        a->overflow = true;
+}
+
+static inline int
+a_add_lit(DfAsm *a, uint64_t val)
+{
+    for (int i = 0; i < a->nlits; i++)
+        if (a->lits[i] == val)
+            return i;
+    if (a->nlits >= DF_MAX_LITERALS)
+    {
+        a->overflow = true;
+        return 0;
+    }
+    a->lits[a->nlits] = val;
+    return a->nlits++;
+}
+
+static inline void
+a_add_fixup(DfAsm *a, int word_idx, DfFixupKind kind, uint16_t aux)
+{
+    if (a->nfixups < DF_MAX_FIXUPS)
+    {
+        a->fixups[a->nfixups].word_idx = (uint16_t) word_idx;
+        a->fixups[a->nfixups].kind = kind;
+        a->fixups[a->nfixups].aux = aux;
+        a->nfixups++;
+    }
+    else
+        a->overflow = true;
+}
+
+/* Load/store helpers */
+static inline void a_ldr_x(DfAsm *a, int rt, int rn, uint32_t off) { a_emit(a, 0xF9400000U | (((off >> 3) & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
+static inline void a_str_x(DfAsm *a, int rt, int rn, uint32_t off) { a_emit(a, 0xF9000000U | (((off >> 3) & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
+static inline void a_ldr_w(DfAsm *a, int rt, int rn, uint32_t off) { a_emit(a, 0xB9400000U | (((off >> 2) & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
+static inline void a_ldrh(DfAsm *a, int rt, int rn, uint32_t off)  { a_emit(a, 0x79400000U | (((off >> 1) & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
+static inline void a_ldrsh(DfAsm *a, int rt, int rn, uint32_t off) { a_emit(a, 0x79C00000U | (((off >> 1) & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
+static inline void a_ldrb(DfAsm *a, int rt, int rn, uint32_t off)  { a_emit(a, 0x39400000U | ((off & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
+static inline void a_ldrsb(DfAsm *a, int rt, int rn, uint32_t off) { a_emit(a, 0x39C00000U | ((off & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
+static inline void a_strb(DfAsm *a, int rt, int rn, uint32_t off)  { a_emit(a, 0x39000000U | ((off & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rt); }
+static inline void a_ldr_d(DfAsm *a, int dt, int rn, uint32_t off) { a_emit(a, 0xFD400000U | (((off >> 3) & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) dt); }
+static inline void a_str_d(DfAsm *a, int dt, int rn, uint32_t off) { a_emit(a, 0xFD000000U | (((off >> 3) & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) dt); }
+
+static inline void a_ldr_lit_x(DfAsm *a, int rt, uint64_t val)
+{
+    int lit = a_add_lit(a, val);
+    a_add_fixup(a, a->ncode, FX_LIT_X, (uint16_t) lit);
+    a_emit(a, 0x58000000U | (uint32_t) rt);
+}
+
+static inline void a_ldr_lit_d(DfAsm *a, int dt, uint64_t bits)
+{
+    int lit = a_add_lit(a, bits);
+    a_add_fixup(a, a->ncode, FX_LIT_D, (uint16_t) lit);
+    a_emit(a, 0x5C000000U | (uint32_t) dt);
+}
+
+static inline void a_movz_x(DfAsm *a, int rd, uint16_t imm16, int hw)
+{
+    a_emit(a, 0xD2800000U | ((uint32_t) hw << 21) | ((uint32_t) imm16 << 5) | (uint32_t) rd);
+}
+
+static inline void a_movz_w(DfAsm *a, int rd, uint16_t imm16)
+{
+    a_emit(a, 0x52800000U | ((uint32_t) imm16 << 5) | (uint32_t) rd);
+}
+
+static inline void a_load_imm64(DfAsm *a, int rd, uint64_t val)
+{
+    if (val <= 0xFFFFULL)
+        a_movz_x(a, rd, (uint16_t) val, 0);
+    else if ((val & ~0xFFFF000000000000ULL) == 0)
+        a_movz_x(a, rd, (uint16_t)(val >> 48), 3);
+    else
+        a_ldr_lit_x(a, rd, val);
+}
+
+static inline void a_load_imm32(DfAsm *a, int rd, int32_t val)
+{
+    uint32_t u = (uint32_t) val;
+    if (u <= 0xFFFFU)
+        a_movz_w(a, rd, (uint16_t) u);
+    else
+        a_ldr_lit_x(a, rd, (uint64_t) u);
+}
+
+/* ALU & FP helpers */
+static inline void a_add_x(DfAsm *a, int rd, int rn, int rm)      { a_emit(a, 0x8B000000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_adds_w(DfAsm *a, int rd, int rn, int rm)     { a_emit(a, 0x2B000000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_subs_w(DfAsm *a, int rd, int rn, int rm)     { a_emit(a, 0x6B000000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_sub_w(DfAsm *a, int rd, int rn, int rm)      { a_emit(a, 0x4B000000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_adds_x(DfAsm *a, int rd, int rn, int rm)     { a_emit(a, 0xAB000000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_adds_x_imm(DfAsm *a, int rd, int rn, uint32_t imm12) { a_emit(a, 0xB1000000U | ((imm12 & 0xFFFU) << 10) | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_adds_x_sxtw(DfAsm *a, int rd, int rn, int rm){ a_emit(a, 0xAB20C000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_subs_x(DfAsm *a, int rd, int rn, int rm)     { a_emit(a, 0xEB000000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_cmp_w(DfAsm *a, int rn, int rm)              { a_emit(a, 0x6B00001FU | ((uint32_t) rm << 16) | ((uint32_t) rn << 5)); }
+static inline void a_cmp_w_imm(DfAsm *a, int rn, uint32_t imm12)  { a_emit(a, 0x7100001FU | ((imm12 & 0xFFFU) << 10) | ((uint32_t) rn << 5)); }
+static inline void a_cmp_x(DfAsm *a, int rn, int rm)              { a_emit(a, 0xEB00001FU | ((uint32_t) rm << 16) | ((uint32_t) rn << 5)); }
+static inline void a_cmp_x_sxtw(DfAsm *a, int rn, int rm)         { a_emit(a, 0xEB20C01FU | ((uint32_t) rm << 16) | ((uint32_t) rn << 5)); }
+static inline void a_sxtw(DfAsm *a, int rd, int rn)               { a_emit(a, 0x93407C00U | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_smull(DfAsm *a, int rd, int rn, int rm)      { a_emit(a, 0x9B207C00U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_mul_x(DfAsm *a, int rd, int rn, int rm)      { a_emit(a, 0x9B007C00U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_smulh(DfAsm *a, int rd, int rn, int rm)      { a_emit(a, 0x9B407C00U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_asr63_x(DfAsm *a, int rd, int rn)            { a_emit(a, 0x937FFC00U | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_and_x(DfAsm *a, int rd, int rn, int rm)      { a_emit(a, 0x8A000000U | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_and_w_7ff(DfAsm *a, int rd, int rn)          { a_emit(a, 0x12002800U | ((uint32_t) rn << 5) | (uint32_t) rd); }
+static inline void a_tst_w_1(DfAsm *a, int rn)                    { a_emit(a, 0x7200001FU | ((uint32_t) rn << 5)); }
+static inline void a_tst_w_3(DfAsm *a, int rn)                    { a_emit(a, 0x7200041FU | ((uint32_t) rn << 5)); }
+static inline void a_fadd_d(DfAsm *a, int dd, int dn, int dm)     { a_emit(a, 0x1E602800U | ((uint32_t) dm << 16) | ((uint32_t) dn << 5) | (uint32_t) dd); }
+static inline void a_fsub_d(DfAsm *a, int dd, int dn, int dm)     { a_emit(a, 0x1E603800U | ((uint32_t) dm << 16) | ((uint32_t) dn << 5) | (uint32_t) dd); }
+static inline void a_fmul_d(DfAsm *a, int dd, int dn, int dm)     { a_emit(a, 0x1E600800U | ((uint32_t) dm << 16) | ((uint32_t) dn << 5) | (uint32_t) dd); }
+static inline void a_fdiv_d(DfAsm *a, int dd, int dn, int dm)     { a_emit(a, 0x1E601800U | ((uint32_t) dm << 16) | ((uint32_t) dn << 5) | (uint32_t) dd); }
+static inline void a_fcmp_d(DfAsm *a, int dn, int dm)             { a_emit(a, 0x1E602000U | ((uint32_t) dm << 16) | ((uint32_t) dn << 5)); }
+static inline void a_fcmp_d_zero(DfAsm *a, int dn)                { a_emit(a, 0x1E602008U | ((uint32_t) dn << 5)); }
+static inline void a_fccmp_d(DfAsm *a, int dn, int dm, int nzcv, int cond) { a_emit(a, 0x1E600400U | ((uint32_t) dm << 16) | ((uint32_t) cond << 12) | ((uint32_t) dn << 5) | ((uint32_t) nzcv & 0xFU)); }
+static inline void a_fmov_x_d(DfAsm *a, int xd, int dn)           { a_emit(a, 0x9E660000U | ((uint32_t) dn << 5) | (uint32_t) xd); }
+static inline void a_ret(DfAsm *a)                                { a_emit(a, 0xD65F03C0U); }
+
+/* Branch-to-fixup helpers */
+static inline void a_bcond_fallback(DfAsm *a, int cond) { a_add_fixup(a, a->ncode, FX_BCOND_FALLBACK, (uint16_t) cond); a_emit(a, 0x54000000U | (uint32_t) cond); }
+static inline void a_cbz_x_fallback(DfAsm *a, int rn)   { a_add_fixup(a, a->ncode, FX_CBZ64_FALLBACK, 0); a_emit(a, 0xB4000000U | (uint32_t) rn); }
+static inline void a_cbnz_w_fallback(DfAsm *a, int rn)  { a_add_fixup(a, a->ncode, FX_CBNZ32_FALLBACK, 0); a_emit(a, 0x35000000U | (uint32_t) rn); }
+static inline void a_bcond_fail(DfAsm *a, int cond)     { a_add_fixup(a, a->ncode, FX_BCOND_FAIL, (uint16_t) cond); a_emit(a, 0x54000000U | (uint32_t) cond); }
+
+/* ============================================================================
+ * Dataflow Netlist IR
+ * ============================================================================ */
+/* ============================================================================
+ * Register Pool (100% Caller-Saved -> ZERO Stack Frame / Spills!)
+ *   x0=state, x1=econtext, x2=isNull (NEVER clobbered!)
+ *   x3=tp, x4=pergroups_base (agg), x5=infmask (0x7FF0000000000000)
+ *   x6..x13 = 8 GPR wire regs; x14, x15 = GPR scratch temps
+ *   d0..d7, d16..d27 = 20 FP wire/acc regs; d28=1.0 (avg), d29..d31 = FP scratch
+ * ============================================================================ */
+#define REG_TP      3
+#define REG_PG      4
+#define REG_INFMASK 5
+#define REG_TMP0    14
+#define REG_TMP1    15
+
+#define FREG_ONE    28
+#define FREG_TMP0   29
+#define FREG_TMP1   30
+#define FREG_TMP2   31
 
 /* Emit finite check on FP reg `dr`: if (bits & infmask) == infmask -> fallback! */
 static void
@@ -1545,7 +1548,7 @@ cpjit_try_compile_dataflow(CpJitContext *ctx,
     DfAsm a;
     memset(&a, 0, sizeof(a));
     DfRegPool rp;
-    rp_init(&rp);
+    rp_init(&rp, 0x00003FC0U, 0x0FFF00FFU);
 
     if (is_qual)
         emit_qual_fn(&a, &g, &rp);
@@ -1601,6 +1604,1375 @@ cpjit_try_compile_dataflow(CpJitContext *ctx,
     }
 
     size_t code_bytes = (size_t) a.ncode * 4;
+    size_t lit_bytes  = (size_t) a.nlits * 8;
+    size_t total_bytes = code_bytes + lit_bytes;
+
+    uint8_t *buf = cpjit_mem_alloc(&ctx->mem, total_bytes);
+    if (!buf)
+        return false;
+
+    cpjit_mem_write_enable(buf, total_bytes);
+    memcpy(buf, a.code, code_bytes);
+    if (lit_bytes > 0)
+        memcpy(buf + code_bytes, a.lits, lit_bytes);
+    cpjit_mem_exec_enable(buf, total_bytes);
+
+    state->evalfunc = (ExprStateEvalFunc) buf;
+    state->evalfunc_private = ctx;
+    return true;
+}
+#elif defined(__x86_64__) || defined(_M_X64)
+/* ============================================================================
+ * x86-64 Condition Codes & Byte-Level Instruction Encoders (SysV)
+ *
+ * Calling convention: rdi = state, rsi = econtext, rdx = isNull, rax = Datum.
+ * Only SysV caller-saved registers are touched (rax rcx rdx rsi rdi r8-r11)
+ * so the emitted function needs no frame, no spills, and no register restore.
+ *
+ * Register roles:
+ *   rdx (isNull) is pinned for the whole function and NEVER clobbered.
+ *   rcx holds the raw tuple payload (tp) after emit_tuple_guard().
+ *   rax is the general scratch; r10 is the literal/range-check scratch and
+ *   is wire-allocatable (nothing needs it between guard and trampoline).
+ *   rsi is pinned to the float8 inf-mask whenever the graph has FP.
+ *   r8 holds the AggStatePerGroup base in aggregate graphs.
+ *   Wire GPR pool: rdi, rsi, r8, r9, r10, r11 (minus rsi/r8 per graph).
+ *
+ * Cold-fallback contract: Tier 1 re-executes the whole expression, so the
+ * trampoline must restore (state, econtext, isNull).  Guard-phase fallbacks
+ * happen before any wire register is touched, but graphs that can *also*
+ * fall back after the wire phase (overflow / finite / NaN / zero-div) set
+ * stksave=true: the entry spilled rdi/rsi to [rsp]/[rsp+8] (16 bytes, red
+ * zone is bypassed with an explicit sub) and the trampoline reloads them.
+ * Pure-comparison graphs skip the spill and keep the zero-frame path.
+ * ============================================================================ */
+#define CC_O  0x0
+#define CC_E  0x4
+#define CC_NE 0x5
+#define CC_B  0x2
+#define CC_AE 0x3
+#define CC_A  0x7
+#define CC_BE 0x6
+#define CC_P  0xA
+#define CC_L  0xC
+#define CC_GE 0xD
+#define CC_LE 0xE
+#define CC_G  0xF
+
+#define OP_ADD 0
+#define OP_AND 4
+#define OP_SUB 5
+#define OP_XOR 6
+#define OP_CMP 7
+
+#define DF_MAX_CODE_BYTES 4096
+#define DF_MAX_FIXUPS     256
+
+#define REG_TP    1              /* rcx: raw tuple payload pointer          */
+#define REG_SCR1  0              /* rax: scratch (also the return register) */
+#define REG_SCR2 10              /* r10: literal / range-check scratch      */
+#define REG_PG    8              /* r8:  AggStatePerGroup base (agg graphs) */
+#define REG_MASK  6              /* rsi: float8 inf-mask (uses_fp_check)    */
+
+/* Call-argument registers (same numbers as the hardware encoding indices) */
+#define ABI_STATE 7              /* rdi: ExprState *  */
+#define ABI_ECTX  6              /* rsi: ExprContext * */
+#define ABI_ISNULL 2             /* rdx: bool *isNull */
+
+#define FREG_ONE 12              /* 1.0 for AVG (pinned) */
+#define FREG_T0  13              /* FP scratch */
+#define FREG_T1  14              /* FP scratch */
+
+#define X86_FPR_POOL  0x00000FFFU    /* xmm0..xmm11 */
+
+typedef enum DfXFixupKind
+{
+    FXJ_FALLBACK = 0,   /* rel32 -> cold fallback trampoline */
+    FXJ_FAIL,           /* rel32 -> qual fail epilogue       */
+    FXJ_LIT             /* disp32 -> literal pool word       */
+} DfXFixupKind;
+
+typedef struct DfFixup
+{
+    uint16_t     off;  /* byte offset of the displacement field */
+    DfXFixupKind kind;
+    uint16_t     aux;  /* literal index for FXJ_LIT */
+} DfFixup;
+
+typedef struct DfAsm
+{
+    uint8_t  code[DF_MAX_CODE_BYTES];
+    int      ncode;
+    uint64_t lits[DF_MAX_LITERALS];
+    int      nlits;
+    DfFixup  fixups[DF_MAX_FIXUPS];
+    int      nfixups;
+    int      fail_off;  /* byte offset of qual fail label (-1 if none) */
+    bool     stksave;   /* entry spilled rdi/rsi for reloadable fallbacks */
+    bool     overflow;
+} DfAsm;
+
+static inline void
+x_put(DfAsm *a, const uint8_t *p, int n)
+{
+    if (a->ncode + n > DF_MAX_CODE_BYTES)
+    {
+        a->overflow = true;
+        return;
+    }
+    memcpy(a->code + a->ncode, p, n);
+    a->ncode += n;
+}
+
+static inline void
+x_add_fixup(DfAsm *a, int off, DfXFixupKind kind, uint16_t aux)
+{
+    if (a->nfixups >= DF_MAX_FIXUPS)
+    {
+        a->overflow = true;
+        return;
+    }
+    a->fixups[a->nfixups].off = (uint16_t) (off < 0 ? 0 : off);
+    a->fixups[a->nfixups].kind = kind;
+    a->fixups[a->nfixups].aux = aux;
+    a->nfixups++;
+}
+
+static inline int
+x_add_lit(DfAsm *a, uint64_t val)
+{
+    for (int i = 0; i < a->nlits; i++)
+        if (a->lits[i] == val)
+            return i;
+    if (a->nlits >= DF_MAX_LITERALS)
+    {
+        a->overflow = true;
+        return 0;
+    }
+    a->lits[a->nlits] = val;
+    return a->nlits++;
+}
+
+static inline uint8_t x_rexb(int w, int r, int b) { return (uint8_t)(0x40 | (w << 3) | (r << 2) | b); }
+static inline uint8_t x_modrm(int mod, int reg, int rm) { return (uint8_t)((mod << 6) | ((reg & 7) << 3) | (rm & 7)); }
+
+/* register-immediate ALU (83 /op ib, else 81 /op id, sign-extended imm32) */
+static inline void
+x_alu_ri(DfAsm *a, int op, int w, int rm, int32_t imm)
+{
+    uint8_t b[8];
+    int n = 0;
+    if (w || rm >= 8)
+        b[n++] = x_rexb(w, 0, rm >= 8);
+    if (imm >= -128 && imm <= 127)
+    {
+        b[n++] = 0x83;
+        b[n++] = x_modrm(3, op, rm);
+        b[n++] = (uint8_t) imm;
+    }
+    else
+    {
+        b[n++] = 0x81;
+        b[n++] = x_modrm(3, op, rm);
+        memcpy(b + n, &imm, 4);
+        n += 4;
+    }
+    x_put(a, b, n);
+}
+
+/* MOV r/m, r (89): rm <- reg (mod=3); 32-bit form zero-extends */
+static inline void
+x_mov_rr(DfAsm *a, int w, int rm, int reg)
+{
+    uint8_t b[3];
+    int n = 0;
+    if (w || rm >= 8 || reg >= 8)
+        b[n++] = x_rexb(w, reg >= 8, rm >= 8);
+    b[n++] = 0x89;
+    b[n++] = x_modrm(3, reg, rm);
+    x_put(a, b, n);
+}
+
+/* legacy ALU / MOV-rr family, register-register: rm <- rm OP reg (mod=3) */
+static inline void
+x_alu_rr(DfAsm *a, int op, int w, int rm, int reg)
+{
+    uint8_t b[3];
+    int high = (rm >= 8) || (reg >= 8);
+    int n = 0;
+    if (w || high)
+        b[n++] = x_rexb(w, reg >= 8, rm >= 8);
+    /* 0x01/0x09/... = 32-bit form; REX.W (w) selects the 64-bit form */
+    b[n++] = (uint8_t)((op << 3) | 1);
+    b[n++] = x_modrm(3, reg, rm);
+    x_put(a, b, n);
+}
+
+/* TEST r/m, r (85 /r) */
+static inline void
+x_test_rr(DfAsm *a, int w, int rm, int reg)
+{
+    uint8_t b[3];
+    int n = 0;
+    if (w || rm >= 8 || reg >= 8)
+        b[n++] = x_rexb(w, reg >= 8, rm >= 8);
+    b[n++] = 0x85;
+    b[n++] = x_modrm(3, reg, rm);
+    x_put(a, b, n);
+}
+
+/* TEST r/m, imm (F6/F7 /0): use for varlena header bits & co */
+static inline void
+x_test_ri(DfAsm *a, int w, int rm, uint32_t imm)
+{
+    uint8_t b[7];
+    int n = 0;
+    if (w || rm >= 8)
+        b[n++] = x_rexb(w, 0, rm >= 8);
+    b[n++] = (uint8_t) (0xF6 + w);
+    b[n++] = x_modrm(3, 0, rm);
+    if (w)
+    {
+        memcpy(b + n, &imm, 4);
+        n += 4;
+    }
+    else
+        b[n++] = (uint8_t) imm;
+    x_put(a, b, n);
+}
+
+/* reg <- imm32 (B8+r id, zero-extends) */
+static inline void
+x_mov_imm32(DfAsm *a, int rd, int32_t imm)
+{
+    uint8_t b[6];
+    int n = 0;
+    if (rd >= 8)
+        b[n++] = x_rexb(0, 0, 1);
+    b[n++] = (uint8_t)(0xB8 + (rd & 7));
+    memcpy(b + n, &imm, 4);
+    n += 4;
+    x_put(a, b, n);
+}
+
+/* load immediate: short encodings for 32-bit / sign-extended imm32 values */
+static inline void
+x_load_imm64(DfAsm *a, int rd, uint64_t val)
+{
+    uint8_t b[10];
+    int n = 0;
+    if (val <= 0xFFFFFFFFULL)
+    {
+        if (rd >= 8)
+            b[n++] = x_rexb(0, 0, 1);
+        b[n++] = (uint8_t)(0xB8 + (rd & 7));
+        uint32_t v = (uint32_t) val;
+        memcpy(b + n, &v, 4);
+        n += 4;
+    }
+    else if ((uint64_t)(int64_t)(int32_t) (uint32_t) val == val)
+    {
+        /* 0xFFFFFFFF80000000..0xFFFFFFFFFFFFFFFF: mov r/m64, imm32 */
+        b[n++] = x_rexb(1, 0, rd >= 8);   /* REX.W required for 64-bit */
+        b[n++] = 0xC7;
+        b[n++] = x_modrm(3, 0, rd);
+        int32_t v = (int32_t) (uint32_t) val;
+        memcpy(b + n, &v, 4);
+        n += 4;
+    }
+    else
+    {
+        /* movabs r64, imm64 */
+        b[n++] = x_rexb(1, 0, rd >= 8);   /* REX.W required for 64-bit */
+        b[n++] = (uint8_t)(0xB8 + (rd & 7));
+        memcpy(b + n, &val, 8);
+        n += 8;
+    }
+    x_put(a, b, n);
+}
+
+/* load reg <- [base + disp32] (8B /r); 32-bit zero-extends like ARM ldr_w */
+static inline void
+x_mov_rm(DfAsm *a, int w, int rd, int base, uint32_t disp)
+{
+    uint8_t b[7];
+    int n = 0;
+    if (w || rd >= 8 || base >= 8)
+        b[n++] = x_rexb(w, rd >= 8, base >= 8);
+    b[n++] = 0x8B;
+    b[n++] = x_modrm(2, rd, base & 7);
+    memcpy(b + n, &disp, 4);
+    n += 4;
+    x_put(a, b, n);
+}
+
+/* store [base + disp32] <- reg (89 /r); rs is the rm-form source */
+static inline void
+x_mov_mr(DfAsm *a, int w, int base, uint32_t disp, int rs)
+{
+    uint8_t b[7];
+    int n = 0;
+    if (w || rs >= 8 || base >= 8)
+        b[n++] = x_rexb(w, rs >= 8, base >= 8);
+    b[n++] = 0x89;
+    b[n++] = x_modrm(2, rs, base & 7);
+    memcpy(b + n, &disp, 4);
+    n += 4;
+    x_put(a, b, n);
+}
+
+/* ALU r/m64/r32 <- reg, memory form: [base+disp32] OP reg */
+static inline void
+x_alu_rm_r(DfAsm *a, int op, int w, int base, uint32_t disp, int rs)
+{
+    uint8_t b[7];
+    int n = 0;
+    if (w || rs >= 8 || base >= 8)
+        b[n++] = x_rexb(w, rs >= 8, base >= 8);
+    /* 0x01/0x09/... = 32-bit form; REX.W (w) selects the 64-bit form */
+    b[n++] = (uint8_t)((op << 3) | 1);
+    b[n++] = x_modrm(2, rs, base & 7);
+    memcpy(b + n, &disp, 4);
+    n += 4;
+    x_put(a, b, n);
+}
+
+/* movsxd r64 <- r32 (REX.W 63 /r mod=3) */
+static inline void
+x_movsxd(DfAsm *a, int rd, int rs)
+{
+    uint8_t b[3];
+    int n = 0;
+    /* MOVSXD always sign-extends a 32-bit source into a 64-bit destination,
+     * so REX.W is mandatory even when both regs are in the low bank.
+     * Without it, `movsxd eax,edi` is a plain 32-bit move that zeroes the
+     * upper half of rax -- negative int4 inputs turn into positive 64-bit
+     * values (off by 2^32). */
+    b[n++] = x_rexb(1, rd >= 8, rs >= 8);
+    b[n++] = 0x63;
+    b[n++] = x_modrm(3, rd, rs);
+    x_put(a, b, n);
+}
+
+/* imul r <- r/m (0F AF /r): two-operand form sets CF/OF on full-width overflow */
+static inline void
+x_imul_rr(DfAsm *a, int w, int rd, int rs)
+{
+    uint8_t b[4];
+    int n = 0;
+    if (w || rd >= 8 || rs >= 8)
+        b[n++] = x_rexb(w, rd >= 8, rs >= 8);
+    b[n++] = 0x0F;
+    b[n++] = 0xAF;
+    b[n++] = x_modrm(3, rd, rs);
+    x_put(a, b, n);
+}
+
+/* zero/sign extending loads from [base + disp32] */
+static inline void
+x_zxld(DfAsm *a, int op2, int sw, int rd, int base, uint32_t disp)
+{
+    uint8_t b[8];
+    int n = 0;
+    int high = (rd >= 8) || (base >= 8);
+    if (sw || high)
+        b[n++] = x_rexb(sw, rd >= 8, base >= 8);
+    b[n++] = 0x0F;
+    b[n++] = (uint8_t) op2;
+    b[n++] = x_modrm(2, rd, base & 7);
+    memcpy(b + n, &disp, 4);
+    n += 4;
+    x_put(a, b, n);
+}
+
+static inline void
+x_movzx_rm8(DfAsm *a, int rd, int base, uint32_t disp)
+{
+    x_zxld(a, 0xB6, 0, rd, base, disp);
+}
+static inline void
+x_movzx_rm16(DfAsm *a, int rd, int base, uint32_t disp)
+{
+    x_zxld(a, 0xB7, 0, rd, base, disp);
+}
+static inline void
+x_movsx_rm8(DfAsm *a, int rd, int base, uint32_t disp)
+{
+    x_zxld(a, 0xBE, 1, rd, base, disp);
+}
+static inline void
+x_movsx_rm16(DfAsm *a, int rd, int base, uint32_t disp)
+{
+    x_zxld(a, 0xBF, 1, rd, base, disp);
+}
+
+/* ---- SSE2 scalar double ---- */
+
+/* addsd/subsd/mulsd/divsd xmm <- xmm (mod=3) with F2 mandatory prefix */
+static inline void
+x_sse_rr(DfAsm *a, int op2, int xd, int xs)
+{
+    uint8_t b[5];
+    int n = 0;
+    b[n++] = 0xF2;
+    if (xd >= 8 || xs >= 8)
+        b[n++] = (uint8_t)(0x40 | (xd >= 8 ? 4 : 0) | (xs >= 8 ? 1 : 0));
+    b[n++] = 0x0F;
+    b[n++] = (uint8_t) op2;
+    b[n++] = x_modrm(3, xd, xs);
+    x_put(a, b, n);
+}
+
+/* two-operand FP op with an internal copy when dst != src1 */
+static inline void
+x_fop(DfAsm *a, int op2, int xd, int s1, int s2)
+{
+    if (xd != s1)
+        x_sse_rr(a, 0x10, xd, s1);      /* movsd xd, s1 */
+    x_sse_rr(a, op2, xd, s2);
+}
+
+/* ucomisd op1, op2 (66 0F 2E /r): unordered sets ZF=PF=CF=1 */
+static inline void
+x_ucomisd_rr(DfAsm *a, int xd, int xs)
+{
+    uint8_t b[5];
+    int n = 0;
+    b[n++] = 0x66;
+    if (xd >= 8 || xs >= 8)
+        b[n++] = (uint8_t)(0x40 | (xd >= 8 ? 4 : 0) | (xs >= 8 ? 1 : 0));
+    b[n++] = 0x0F;
+    b[n++] = 0x2E;
+    b[n++] = x_modrm(3, xd, xs);
+    x_put(a, b, n);
+}
+
+static inline void
+x_xorps(DfAsm *a, int xd)
+{
+    uint8_t b[4];
+    int n = 0;
+    if (xd >= 8)
+        /* REX.R extends the reg field (both operands are xd).  Using REX.B
+         * here produced `xorps xmm5,xmm13` instead of `xorps xmm13,xmm13`,
+         * leaving the scratch register non-zero. */
+        b[n++] = x_rexb(0, 1, 0);
+    b[n++] = 0x0F;
+    b[n++] = 0x57;
+    b[n++] = x_modrm(3, xd, xd);
+    x_put(a, b, n);
+}
+
+/* movsd xd <- [base + disp32] (F2 0F 10 /r, mod=2) */
+static inline void
+x_movsd_load(DfAsm *a, int xd, int base, uint32_t disp)
+{
+    uint8_t b[10];
+    int n = 0;
+    b[n++] = 0xF2;
+    if (xd >= 8 || base >= 8)
+        b[n++] = (uint8_t)(0x40 | (xd >= 8 ? 4 : 0) | (base >= 8 ? 1 : 0));
+    b[n++] = 0x0F;
+    b[n++] = 0x10;
+    b[n++] = x_modrm(2, xd, base & 7);
+    memcpy(b + n, &disp, 4);
+    n += 4;
+    x_put(a, b, n);
+}
+
+/* movsd [base + disp32] <- xs (F2 0F 11 /r, mod=2) */
+static inline void
+x_movsd_store(DfAsm *a, int base, uint32_t disp, int xs)
+{
+    uint8_t b[10];
+    int n = 0;
+    b[n++] = 0xF2;
+    if (xs >= 8 || base >= 8)
+        b[n++] = (uint8_t)(0x40 | (xs >= 8 ? 4 : 0) | (base >= 8 ? 1 : 0));
+    b[n++] = 0x0F;
+    b[n++] = 0x11;
+    b[n++] = x_modrm(2, xs, base & 7);
+    memcpy(b + n, &disp, 4);
+    n += 4;
+    x_put(a, b, n);
+}
+
+/* movq r64 <- xmm (66 REX.W 0F 7E /r): bit-copy double bits for masking */
+static inline void
+x_movq_gpr_xmm(DfAsm *a, int gpr, int sx)
+{
+    uint8_t b[5];
+    int n = 0;
+    b[n++] = 0x66;
+    if (gpr >= 8 || sx >= 8)
+        b[n++] = x_rexb(1, sx >= 8, gpr >= 8);
+    b[n++] = 0x0F;
+    b[n++] = 0x7E;
+    b[n++] = x_modrm(3, sx, gpr);
+    x_put(a, b, n);
+}
+
+/* gpr <- *rip_disp32* (8B with mod=0 rm=101): literal pool pointer load */
+static inline int
+x_lit_gpr(DfAsm *a, int rd, uint16_t lit)
+{
+    uint8_t b[8];
+    int n = 0;
+    if (rd >= 8)
+        b[n++] = x_rexb(1, rd >= 8, 0);
+    b[n++] = 0x8B;
+    b[n++] = x_modrm(0, rd, 5);
+    int pos = a->ncode + n;
+    uint32_t zero = 0;
+    memcpy(b + n, &zero, 4);
+    n += 4;
+    x_put(a, b, n);
+    if (a->overflow)
+        return -1;
+    x_add_fixup(a, pos, FXJ_LIT, lit);
+    return pos;
+}
+
+/* xmm <- *rip_disp32* (F2 0F 10 /r, mod=0 rm=101): 64-bit double literal */
+static inline int
+x_lit_fpr(DfAsm *a, int xd, uint16_t lit)
+{
+    uint8_t b[10];
+    int n = 0;
+    b[n++] = 0xF2;
+    if (xd >= 8)
+        b[n++] = x_rexb(0, 1, 0);
+    b[n++] = 0x0F;
+    b[n++] = 0x10;
+    b[n++] = (uint8_t)(0x05 | ((xd & 7) << 3));
+    int pos = a->ncode + n;
+    uint32_t zero = 0;
+    memcpy(b + n, &zero, 4);
+    n += 4;
+    x_put(a, b, n);
+    if (a->overflow)
+        return -1;
+    x_add_fixup(a, pos, FXJ_LIT, lit);
+    return pos;
+}
+
+/* jmp *rip_disp32* (FF 25): absolute indirect through literal pool word */
+static inline int
+x_jmp_lit(DfAsm *a, uint16_t lit)
+{
+    const uint8_t op[2] = {0xFF, 0x25};
+    uint8_t b[6];
+    int pos;
+    memcpy(b, op, 2);
+    pos = a->ncode + 2;
+    memset(b + 2, 0, 4);
+    x_put(a, b, 6);
+    if (a->overflow)
+        return -1;
+    x_add_fixup(a, pos, FXJ_LIT, lit);
+    return pos;
+}
+
+/* jcc rel32: returns displacement-field byte offset, or -1 on overflow */
+static inline int
+x_jcc32(DfAsm *a, int cc)
+{
+    uint8_t b[6];
+    b[0] = 0x0F;
+    b[1] = (uint8_t)(0x80 + cc);
+    memset(b + 2, 0, 4);
+    int pos = a->ncode + 2;
+    x_put(a, b, 6);
+    if (a->overflow)
+        return -1;
+    return pos;
+}
+
+/* jcc rel8: returns displacement byte offset */
+static inline int
+x_jcc8(DfAsm *a, int cc)
+{
+    uint8_t b[2];
+    b[0] = (uint8_t)(0x70 + cc);
+    b[1] = 0;
+    int pos = a->ncode + 1;
+    x_put(a, b, 2);
+    if (a->overflow)
+        return -1;
+    return pos;
+}
+
+static inline void
+x_patch_rel8(DfAsm *a, int pos, int target_off)
+{
+    if (pos < 0 || pos + 1 >= DF_MAX_CODE_BYTES)
+    {
+        a->overflow = true;
+        return;
+    }
+    int32_t d = target_off - (pos + 1);
+    if (d < -128 || d > 127)
+    {
+        a->overflow = true;
+        return;
+    }
+    a->code[pos] = (uint8_t) d;
+}
+
+static inline void
+x_ret(DfAsm *a)
+{
+    const uint8_t b = 0xC3;
+    x_put(a, &b, 1);
+}
+
+/* entry prologue/epilogue for reloadable-fallback graphs (spill rdi/rsi) */
+static inline void
+x_save_args(DfAsm *a)
+{
+    static const uint8_t sub16[] = {0x48, 0x83, 0xEC, 0x10};            /* sub rsp, 16 */
+    static const uint8_t s1[]    = {0x48, 0x89, 0x3C, 0x24};            /* mov [rsp], rdi */
+    static const uint8_t s2[]    = {0x48, 0x89, 0x74, 0x24, 0x08};      /* mov [rsp+8], rsi */
+    x_put(a, sub16, 4);
+    x_put(a, s1, 4);
+    x_put(a, s2, 5);
+}
+
+static inline void
+x_restore_sp(DfAsm *a)
+{
+    static const uint8_t b[] = {0x48, 0x83, 0xC4, 0x10};                /* add rsp, 16 */
+    x_put(a, b, 4);
+}
+
+#define X86_FB(a, cc)   do { int p_ = x_jcc32((a), (cc)); if (p_ >= 0) x_add_fixup((a), p_, FXJ_FALLBACK, 0); } while (0)
+#define X86_FAIL(a, cc) do { int p_ = x_jcc32((a), (cc)); if (p_ >= 0) x_add_fixup((a), p_, FXJ_FAIL, 0); } while (0)
+
+/* Emit finite check on FP reg `dx`: if (bits & infmask) == infmask -> fallback! */
+static void
+emit_check_f8_finite(DfAsm *a, int dx)
+{
+    x_movq_gpr_xmm(a, REG_SCR1, dx);
+    x_alu_rr(a, OP_AND, 1, REG_SCR1, REG_MASK);
+    x_alu_rr(a, OP_CMP, 1, REG_SCR1, REG_MASK);
+    X86_FB(a, CC_E);
+}
+
+/* Recursively emit a wire node on demand into its allocated register (CSE!) */
+static int8_t
+emit_wire(DfAsm *a, DfGraph *g, DfRegPool *rp, int16_t nid)
+{
+    DfNode *n = &g->nodes[nid];
+    if (n->emitted)
+        return n->reg;
+
+    switch (n->op)
+    {
+        case DF_COL_I32:
+            n->reg = rp_alloc_gpr(rp);
+            x_mov_rm(a, 0, n->reg, REG_TP, (uint32_t) n->b);
+            break;
+        case DF_COL_I64:
+            n->reg = rp_alloc_gpr(rp);
+            x_mov_rm(a, 1, n->reg, REG_TP, (uint32_t) n->b);
+            break;
+        case DF_COL_F64:
+            n->reg = rp_alloc_fpr(rp);
+            x_movsd_load(a, n->reg, REG_TP, (uint32_t) n->b);
+            break;
+        case DF_COL_I16:
+            n->reg = rp_alloc_gpr(rp);
+            x_movsx_rm16(a, n->reg, REG_TP, (uint32_t) n->b);
+            break;
+        case DF_COL_I8:
+            n->reg = rp_alloc_gpr(rp);
+            x_movsx_rm8(a, n->reg, REG_TP, (uint32_t) n->b);
+            break;
+
+        case DF_CONST_I64:
+            n->reg = rp_alloc_gpr(rp);
+            x_load_imm64(a, n->reg, n->imm64);
+            break;
+        case DF_CONST_F64:
+            n->reg = rp_alloc_fpr(rp);
+            x_lit_fpr(a, n->reg, (uint16_t) x_add_lit(a, n->imm64));
+            break;
+
+        case DF_I4_ADD:
+        {
+            int8_t rl = emit_wire(a, g, rp, n->a);
+            int8_t rr = emit_wire(a, g, rp, n->b);
+            n->reg = rp_alloc_gpr(rp);
+            x_mov_rr(a, 0, n->reg, rl);
+            x_alu_rr(a, OP_ADD, 0, n->reg, rr);
+            X86_FB(a, CC_O);
+            df_release_use(g, rp, n->a);
+            df_release_use(g, rp, n->b);
+            break;
+        }
+        case DF_I4_SUB:
+        {
+            int8_t rl = emit_wire(a, g, rp, n->a);
+            int8_t rr = emit_wire(a, g, rp, n->b);
+            n->reg = rp_alloc_gpr(rp);
+            x_mov_rr(a, 0, n->reg, rl);
+            x_alu_rr(a, OP_SUB, 0, n->reg, rr);
+            X86_FB(a, CC_O);
+            df_release_use(g, rp, n->a);
+            df_release_use(g, rp, n->b);
+            break;
+        }
+        case DF_I4_MUL:
+        {
+            int8_t rl = emit_wire(a, g, rp, n->a);
+            int8_t rr = emit_wire(a, g, rp, n->b);
+            n->reg = rp_alloc_gpr(rp);
+            x_mov_rr(a, 0, n->reg, rl);
+            x_imul_rr(a, 0, n->reg, rr);
+            X86_FB(a, CC_O);
+            df_release_use(g, rp, n->a);
+            df_release_use(g, rp, n->b);
+            break;
+        }
+
+        case DF_I8_ADD:
+        {
+            int8_t rl = emit_wire(a, g, rp, n->a);
+            int8_t rr = emit_wire(a, g, rp, n->b);
+            n->reg = rp_alloc_gpr(rp);
+            x_mov_rr(a, 1, n->reg, rl);
+            x_alu_rr(a, OP_ADD, 1, n->reg, rr);
+            X86_FB(a, CC_O);
+            df_release_use(g, rp, n->a);
+            df_release_use(g, rp, n->b);
+            break;
+        }
+        case DF_I8_SUB:
+        {
+            int8_t rl = emit_wire(a, g, rp, n->a);
+            int8_t rr = emit_wire(a, g, rp, n->b);
+            n->reg = rp_alloc_gpr(rp);
+            x_mov_rr(a, 1, n->reg, rl);
+            x_alu_rr(a, OP_SUB, 1, n->reg, rr);
+            X86_FB(a, CC_O);
+            df_release_use(g, rp, n->a);
+            df_release_use(g, rp, n->b);
+            break;
+        }
+        case DF_I8_MUL:
+        {
+            /* two-operand 64-bit imul sets OF iff the 128-bit product's high
+             * half differs from the low 64 bits (same check as smulh+asr) */
+            int8_t rl = emit_wire(a, g, rp, n->a);
+            int8_t rr = emit_wire(a, g, rp, n->b);
+            n->reg = rp_alloc_gpr(rp);
+            x_mov_rr(a, 1, n->reg, rl);
+            x_imul_rr(a, 1, n->reg, rr);
+            X86_FB(a, CC_O);
+            df_release_use(g, rp, n->a);
+            df_release_use(g, rp, n->b);
+            break;
+        }
+
+        case DF_F8_ADD:
+        {
+            int8_t rl = emit_wire(a, g, rp, n->a);
+            int8_t rr = emit_wire(a, g, rp, n->b);
+            n->reg = rp_alloc_fpr(rp);
+            x_fop(a, 0x58, n->reg, rl, rr);
+            emit_check_f8_finite(a, n->reg);
+            df_release_use(g, rp, n->a);
+            df_release_use(g, rp, n->b);
+            break;
+        }
+        case DF_F8_SUB:
+        {
+            int8_t rl = emit_wire(a, g, rp, n->a);
+            int8_t rr = emit_wire(a, g, rp, n->b);
+            n->reg = rp_alloc_fpr(rp);
+            x_fop(a, 0x5C, n->reg, rl, rr);
+            emit_check_f8_finite(a, n->reg);
+            df_release_use(g, rp, n->a);
+            df_release_use(g, rp, n->b);
+            break;
+        }
+        case DF_F8_MUL:
+        {
+            int8_t rl = emit_wire(a, g, rp, n->a);
+            int8_t rr = emit_wire(a, g, rp, n->b);
+            n->reg = rp_alloc_fpr(rp);
+            x_fop(a, 0x59, n->reg, rl, rr);
+            emit_check_f8_finite(a, n->reg);
+            /* Underflow guard: if result == 0.0 and both inputs != 0.0 -> fallback */
+            x_xorps(a, FREG_T0);
+            x_ucomisd_rr(a, FREG_T0, n->reg);
+            int sk1 = x_jcc8(a, CC_NE);
+            x_ucomisd_rr(a, FREG_T0, rl);
+            int sk2 = x_jcc8(a, CC_E);
+            x_ucomisd_rr(a, FREG_T0, rr);
+            X86_FB(a, CC_NE);
+            x_patch_rel8(a, sk1, a->ncode);
+            x_patch_rel8(a, sk2, a->ncode);
+            df_release_use(g, rp, n->a);
+            df_release_use(g, rp, n->b);
+            break;
+        }
+        case DF_F8_DIV:
+        {
+            int8_t rl = emit_wire(a, g, rp, n->a);
+            int8_t rr = emit_wire(a, g, rp, n->b);
+            n->reg = rp_alloc_fpr(rp);
+            x_xorps(a, FREG_T0);
+            x_ucomisd_rr(a, FREG_T0, rr);
+            X86_FB(a, CC_E);
+            x_fop(a, 0x5E, n->reg, rl, rr);
+            emit_check_f8_finite(a, n->reg);
+            /* Underflow guard: if result == 0.0 and lhs != 0.0 -> fallback */
+            x_xorps(a, FREG_T0);
+            x_ucomisd_rr(a, FREG_T0, n->reg);
+            int sk = x_jcc8(a, CC_NE);
+            x_ucomisd_rr(a, FREG_T0, rl);
+            X86_FB(a, CC_NE);
+            x_patch_rel8(a, sk, a->ncode);
+            df_release_use(g, rp, n->a);
+            df_release_use(g, rp, n->b);
+            break;
+        }
+
+        default:
+            rp->oom = true;
+            return 0;
+    }
+
+    n->emitted = true;
+    return n->reg;
+}
+
+/* mov r10d, rx / sub imm / cmp imm / jcc fail — signed int32, full range */
+static void
+x_i4_range_fail(DfAsm *a, int8_t rx, int32_t lo, uint32_t span, bool inclusive)
+{
+    x_mov_rr(a, 0, REG_SCR2, rx);
+    x_alu_ri(a, OP_SUB, 0, REG_SCR2, lo);
+    x_alu_ri(a, OP_CMP, 0, REG_SCR2, (int32_t) span);
+    X86_FAIL(a, inclusive ? CC_A : CC_AE);
+}
+
+/* Map DfCmp -> x86 CC that triggers when the predicate FAILS (signed int) */
+static int
+df_cmp_fail_cc(DfCmp c)
+{
+    switch (c)
+    {
+        case DCMP_EQ: return CC_NE;
+        case DCMP_NE: return CC_E;
+        case DCMP_LT: return CC_GE;
+        case DCMP_LE: return CC_G;
+        case DCMP_GT: return CC_LE;
+        case DCMP_GE: return CC_L;
+    }
+    return CC_NE;
+}
+
+/* Map DfCmp -> x86 CC for FAIL after comparing (dl, dr) with ucomisd.
+ * Unordered was already diverted to the fallback by the caller. */
+static int
+df_f8_fail_cc(DfCmp c)
+{
+    switch (c)
+    {
+        case DCMP_EQ: return CC_NE;     /* !equal            */
+        case DCMP_NE: return CC_E;      /* equal             */
+        case DCMP_LT: return CC_AE;     /* !(dl < dr)        */
+        case DCMP_LE: return CC_A;      /* dl > dr           */
+        case DCMP_GT: return CC_BE;     /* !(dl > dr)        */
+        case DCMP_GE: return CC_B;      /* dl < dr           */
+    }
+    return CC_NE;
+}
+
+/* Emit upfront HeapTuple/BufferHeapTuple + !HEAP_HASNULL + tup_natts guard */
+static void
+emit_tuple_guard(DfAsm *a, const DfGraph *g)
+{
+    if (g->slot_src == DF_SLOT_NONE || g->max_attnum == 0)
+        return;
+
+    uint32_t slot_off = (g->slot_src == DF_SLOT_SCAN)  ? (uint32_t) offsetof(ExprContext, ecxt_scantuple) :
+                        (g->slot_src == DF_SLOT_INNER) ? (uint32_t) offsetof(ExprContext, ecxt_innertuple) :
+                                                         (uint32_t) offsetof(ExprContext, ecxt_outertuple);
+    /* rax = slot = econtext->ecxt_*tuple */
+    x_mov_rm(a, 1, REG_SCR1, ABI_ECTX, slot_off);
+    x_test_rr(a, 1, REG_SCR1, REG_SCR1);
+    X86_FB(a, CC_E);
+
+    /* Check slot->tts_ops == &TTSOpsBufferHeapTuple || == &TTSOpsHeapTuple */
+    x_lit_gpr(a, REG_SCR2, (uint16_t) x_add_lit(a, (uint64_t)(uintptr_t) &TTSOpsBufferHeapTuple));
+    x_alu_rm_r(a, OP_CMP, 1, REG_SCR1, (uint32_t) offsetof(TupleTableSlot, tts_ops), REG_SCR2);
+    int ok_disp = x_jcc8(a, CC_E);
+    x_lit_gpr(a, REG_SCR2, (uint16_t) x_add_lit(a, (uint64_t)(uintptr_t) &TTSOpsHeapTuple));
+    x_alu_rm_r(a, OP_CMP, 1, REG_SCR1, (uint32_t) offsetof(TupleTableSlot, tts_ops), REG_SCR2);
+    X86_FB(a, CC_NE);
+    x_patch_rel8(a, ok_disp, a->ncode);
+
+    /* rax = hslot->tuple; check != NULL */
+    x_mov_rm(a, 1, REG_SCR1, REG_SCR1, (uint32_t) offsetof(HeapTupleTableSlot, tuple));
+    x_test_rr(a, 1, REG_SCR1, REG_SCR1);
+    X86_FB(a, CC_E);
+
+    /* rcx = tp: tup->t_data (HeapTupleHeader) */
+    x_mov_rm(a, 1, REG_TP, REG_SCR1, (uint32_t) offsetof(HeapTupleData, t_data));
+
+    /* Check (tuphdr->t_infomask & HEAP_HASNULL) == 0 */
+    x_movzx_rm16(a, REG_SCR1, REG_TP, (uint32_t) offsetof(HeapTupleHeaderData, t_infomask));
+    x_alu_ri(a, OP_AND, 0, REG_SCR1, HEAP_HASNULL);
+    x_test_rr(a, 0, REG_SCR1, REG_SCR1);
+    X86_FB(a, CC_NE);
+
+    /* Check (tuphdr->t_infomask2 & HEAP_NATTS_MASK) >= max_attnum */
+    x_movzx_rm16(a, REG_SCR1, REG_TP, (uint32_t) offsetof(HeapTupleHeaderData, t_infomask2));
+    x_alu_ri(a, OP_AND, 0, REG_SCR1, 0x7FF);
+    x_alu_ri(a, OP_CMP, 0, REG_SCR1, (int32_t) g->max_attnum);
+    X86_FB(a, CC_L);
+
+    /* rcx = tp = (char *)tuphdr + tuphdr->t_hoff */
+    x_movzx_rm8(a, REG_SCR1, REG_TP, (uint32_t) offsetof(HeapTupleHeaderData, t_hoff));
+    x_alu_rr(a, OP_ADD, 1, REG_TP, REG_SCR1);
+}
+
+/* ============================================================================
+ * Pass 2A: Emit Leaf On-Demand Dataflow QUAL Function
+ * ============================================================================ */
+static void
+emit_qual_fn(DfAsm *a, DfGraph *g, DfRegPool *rp)
+{
+    emit_tuple_guard(a, g);
+
+    if (g->uses_fp_check)
+        x_load_imm64(a, REG_MASK, 0x7FF0000000000000ULL);
+
+    for (int i = 0; i < g->nquals; i++)
+    {
+        DfNode *q = &g->nodes[g->quals[i]];
+        switch (q->op)
+        {
+            case DF_I4_RANGE:
+            {
+                /* Unsigned wrap range trick: (uint32)(x - lo) < span (or <= span) */
+                int8_t rx = emit_wire(a, g, rp, q->a);
+                int32_t lo = (int32_t)(q->imm64 & 0xFFFFFFFFULL);
+                uint32_t span = (uint32_t)(q->imm64 >> 32);
+                x_i4_range_fail(a, rx, lo, span, q->subop != 0);
+                df_release_use(g, rp, q->a);
+                break;
+            }
+            case DF_F8_RANGE:
+            {
+                /* x86 has no conditional compare; decompose into two ucomisd.
+                 * NaN must funnel to the cold fallback (PG total order). */
+                int8_t dx = emit_wire(a, g, rp, q->a);
+                x_lit_fpr(a, FREG_T0, (uint16_t) x_add_lit(a, q->imm64));
+                x_lit_fpr(a, FREG_T1, (uint16_t) x_add_lit(a, q->imm64_hi));
+                x_ucomisd_rr(a, dx, FREG_T0);   /* dx vs lo */
+                X86_FB(a, CC_P);                /* NaN -> exact PG total order */
+                X86_FAIL(a, CC_B);              /* dx < lo */
+                x_ucomisd_rr(a, FREG_T1, dx);   /* hi vs dx */
+                X86_FAIL(a, q->subop ? CC_B : CC_BE);   /* incl: dx>hi; excl: dx>=hi */
+                df_release_use(g, rp, q->a);
+                break;
+            }
+            case DF_I4_CMP:
+            {
+                int8_t rl = emit_wire(a, g, rp, q->a);
+                int8_t rr = emit_wire(a, g, rp, q->b);
+                x_alu_rr(a, OP_CMP, 0, rl, rr);
+                X86_FAIL(a, df_cmp_fail_cc((DfCmp) q->subop));
+                df_release_use(g, rp, q->a);
+                df_release_use(g, rp, q->b);
+                break;
+            }
+            case DF_I8_CMP:
+            {
+                int8_t rl = emit_wire(a, g, rp, q->a);
+                int8_t rr = emit_wire(a, g, rp, q->b);
+                x_alu_rr(a, OP_CMP, 1, rl, rr);
+                X86_FAIL(a, df_cmp_fail_cc((DfCmp) q->subop));
+                df_release_use(g, rp, q->a);
+                df_release_use(g, rp, q->b);
+                break;
+            }
+            case DF_I48_CMP:
+            {
+                int8_t rl = emit_wire(a, g, rp, q->a);
+                int8_t rr = emit_wire(a, g, rp, q->b);
+                x_movsxd(a, REG_SCR1, rl);
+                x_alu_rr(a, OP_CMP, 1, REG_SCR1, rr);
+                X86_FAIL(a, df_cmp_fail_cc((DfCmp) q->subop));
+                df_release_use(g, rp, q->a);
+                df_release_use(g, rp, q->b);
+                break;
+            }
+            case DF_I84_CMP:
+            {
+                int8_t rl = emit_wire(a, g, rp, q->a);
+                int8_t rr = emit_wire(a, g, rp, q->b);
+                x_movsxd(a, REG_SCR1, rr);
+                x_alu_rr(a, OP_CMP, 1, rl, REG_SCR1);
+                X86_FAIL(a, df_cmp_fail_cc((DfCmp) q->subop));
+                df_release_use(g, rp, q->a);
+                df_release_use(g, rp, q->b);
+                break;
+            }
+            case DF_F8_CMP:
+            {
+                int8_t dl = emit_wire(a, g, rp, q->a);
+                int8_t dr = emit_wire(a, g, rp, q->b);
+                x_ucomisd_rr(a, dl, dr);
+                X86_FB(a, CC_P);                /* NaN -> exact PG total order */
+                X86_FAIL(a, df_f8_fail_cc((DfCmp) q->subop));
+                df_release_use(g, rp, q->a);
+                df_release_use(g, rp, q->b);
+                break;
+            }
+            default:
+                rp->oom = true;
+                return;
+        }
+    }
+
+    /* All predicates passed -> *isNull = false; return BoolGetDatum(true) */
+    {
+        const uint8_t b[] = {0xC6, 0x02, 0x00};     /* mov byte [rdx], 0 */
+        x_put(a, b, 3);
+    }
+    if (a->stksave)
+        x_restore_sp(a);
+    x_mov_imm32(a, REG_SCR1, 1);
+    x_ret(a);
+
+    /* Fail label: patch all FXJ_FAIL to here! */
+    a->fail_off = a->ncode;
+    {
+        const uint8_t b[] = {0xC6, 0x02, 0x00};     /* mov byte [rdx], 0 */
+        x_put(a, b, 3);
+    }
+    if (a->stksave)
+        x_restore_sp(a);
+    x_alu_rr(a, OP_XOR, 0, REG_SCR1, REG_SCR1);
+    x_ret(a);
+}
+
+/* ============================================================================
+ * Pass 2B: Emit Leaf Transactional Dataflow AGG Function
+ *   Phase 1: Guard slot + all_pergroups[setoff] + all pergroup init states
+ *   Phase 2: Wire-routed CSE DAG compute + new accumulator values in regs
+ *   Phase 3: Atomic commit to pergroup[0..K-1].transValue, return 0!
+ * ============================================================================ */
+static void
+emit_agg_fn(DfAsm *a, DfGraph *g, DfRegPool *rp)
+{
+    /* Phase 1A: Tuple guard (loads rcx = tp) */
+    emit_tuple_guard(a, g);
+
+    /* Phase 1B: Load r8 = ((AggState*)state->parent)->all_pergroups[setoff] */
+    x_mov_rm(a, 1, REG_PG, ABI_STATE, (uint32_t) offsetof(ExprState, parent));
+    x_mov_rm(a, 1, REG_PG, REG_PG, (uint32_t) offsetof(AggState, all_pergroups));
+    x_mov_rm(a, 1, REG_PG, REG_PG, (uint32_t)(g->agg_setoff * sizeof(AggStatePerGroup)));
+    x_test_rr(a, 1, REG_PG, REG_PG);
+    X86_FB(a, CC_E);
+
+    if (g->uses_fp_check)
+        x_load_imm64(a, REG_MASK, 0x7FF0000000000000ULL);
+    if (g->uses_avg)
+        x_lit_fpr(a, FREG_ONE, (uint16_t) x_add_lit(a, 0x3FF0000000000000ULL));
+
+    /* Phase 1C: Verify EVERY aggregate's pergroup slot is initialized & non-NULL
+     * BEFORE mutating anything -> 100% atomic fallback on row #1 of each group! */
+    for (int i = 0; i < g->naggs; i++)
+    {
+        DfAggItem *ai = &g->aggs[i];
+        uint32_t pg_off = (uint32_t)(ai->transno * sizeof(AggStatePerGroupData));
+
+        if (ai->kind == DAGG_INT8INC || ai->kind == DAGG_INT4_SUM)
+        {
+            x_movzx_rm8(a, REG_SCR1, REG_PG, pg_off + (uint32_t) offsetof(AggStatePerGroupData, transValueIsNull));
+            x_test_rr(a, 0, REG_SCR1, REG_SCR1);
+            X86_FB(a, CC_NE);
+        }
+        else if (ai->kind == DAGG_FLOAT8_SUM)
+        {
+            /* Load BOTH transValueIsNull & noTransValue in one 16-bit load! */
+            x_movzx_rm16(a, REG_SCR1, REG_PG, pg_off + (uint32_t) offsetof(AggStatePerGroupData, transValueIsNull));
+            x_test_rr(a, 0, REG_SCR1, REG_SCR1);
+            X86_FB(a, CC_NE);
+        }
+        else if (ai->kind == DAGG_FLOAT8_AVG)
+        {
+            x_movzx_rm16(a, REG_SCR1, REG_PG, pg_off + (uint32_t) offsetof(AggStatePerGroupData, transValueIsNull));
+            x_test_rr(a, 0, REG_SCR1, REG_SCR1);
+            X86_FB(a, CC_NE);
+            ai->arr_reg = rp_alloc_gpr(rp);
+            x_mov_rm(a, 1, ai->arr_reg, REG_PG, pg_off + (uint32_t) offsetof(AggStatePerGroupData, transValue));
+            x_test_rr(a, 1, ai->arr_reg, ai->arr_reg);
+            X86_FB(a, CC_E);
+            /* Verify uncompressed 4-byte varlena ((vl_len_ & 3) == 0) */
+            x_mov_rm(a, 0, REG_SCR1, ai->arr_reg, 0);
+            x_test_ri(a, 0, REG_SCR1, 3);
+            X86_FB(a, CC_NE);
+            /* Verify ndim == 1 AND dataoffset == 0 */
+            x_mov_rm(a, 0, REG_SCR1, ai->arr_reg, (uint32_t) offsetof(ArrayType, ndim));
+            x_alu_ri(a, OP_CMP, 0, REG_SCR1, 1);
+            X86_FB(a, CC_NE);
+            x_mov_rm(a, 0, REG_SCR1, ai->arr_reg, (uint32_t) offsetof(ArrayType, dataoffset));
+            x_test_rr(a, 0, REG_SCR1, REG_SCR1);
+            X86_FB(a, CC_NE);
+        }
+    }
+
+    /* Phase 2: Compute all CSE wires + new accumulator values in registers (NO stores yet!) */
+    for (int i = 0; i < g->naggs; i++)
+    {
+        DfAggItem *ai = &g->aggs[i];
+        uint32_t pg_off = (uint32_t)(ai->transno * sizeof(AggStatePerGroupData));
+
+        if (ai->kind == DAGG_INT8INC)
+        {
+            ai->res_reg = rp_alloc_gpr(rp);
+            x_mov_rm(a, 1, ai->res_reg, REG_PG, pg_off + (uint32_t) offsetof(AggStatePerGroupData, transValue));
+            x_alu_ri(a, OP_ADD, 1, ai->res_reg, 1);
+            X86_FB(a, CC_O);
+        }
+        else if (ai->kind == DAGG_INT4_SUM)
+        {
+            int8_t rv = emit_wire(a, g, rp, ai->val_node);
+            ai->res_reg = rp_alloc_gpr(rp);
+            x_mov_rm(a, 1, ai->res_reg, REG_PG, pg_off + (uint32_t) offsetof(AggStatePerGroupData, transValue));
+            x_movsxd(a, REG_SCR1, rv);
+            x_alu_rr(a, OP_ADD, 1, ai->res_reg, REG_SCR1);
+            X86_FB(a, CC_O);
+            df_release_use(g, rp, ai->val_node);
+        }
+        else if (ai->kind == DAGG_FLOAT8_SUM)
+        {
+            int8_t dv = emit_wire(a, g, rp, ai->val_node);
+            ai->res_reg = rp_alloc_fpr(rp);
+            x_movsd_load(a, ai->res_reg, REG_PG, pg_off + (uint32_t) offsetof(AggStatePerGroupData, transValue));
+            x_sse_rr(a, 0x58, ai->res_reg, dv);
+            emit_check_f8_finite(a, ai->res_reg);
+            df_release_use(g, rp, ai->val_node);
+        }
+        else if (ai->kind == DAGG_FLOAT8_AVG)
+        {
+            /* Exact PostgreSQL float8_accum Youngs-Cramer update on ArrayType float8[3] */
+            int8_t dx = emit_wire(a, g, rp, ai->val_node);
+            emit_check_f8_finite(a, dx);
+
+            ai->res_reg  = rp_alloc_fpr(rp); /* N2 */
+            ai->aux_reg1 = rp_alloc_fpr(rp); /* Sx2 */
+            ai->aux_reg2 = rp_alloc_fpr(rp); /* Sxx2 */
+            int8_t oldn = rp_alloc_fpr(rp);  /* old N (dies in the denom mul) */
+
+            x_movsd_load(a, oldn, ai->arr_reg, 24);
+            x_xorps(a, FREG_T0);
+            /* jbe after `ucomisd oldN, 0` fires when oldN <= 0 (or NaN):
+             * first row of each group must be handled by the interpreter. */
+            x_ucomisd_rr(a, oldn, FREG_T0);
+            X86_FB(a, CC_BE);                /* oldN <= 0.0 -> first row fallback */
+
+            x_movsd_load(a, ai->aux_reg1, ai->arr_reg, 32); /* old Sx */
+            x_movsd_load(a, ai->aux_reg2, ai->arr_reg, 40); /* old Sxx */
+
+            x_fop(a, 0x58, ai->res_reg, oldn, FREG_ONE);    /* N2 = oldN + 1.0 */
+            x_fop(a, 0x58, ai->aux_reg1, ai->aux_reg1, dx); /* Sx2 = Sx + x */
+            emit_check_f8_finite(a, ai->aux_reg1);
+
+            /* tmp = x * N2 - Sx2; denom = N2 * oldN; Sxx2 = Sxx + (tmp * tmp) / denom */
+            x_fop(a, 0x59, FREG_T1, dx, ai->res_reg);
+            x_fop(a, 0x5C, FREG_T1, FREG_T1, ai->aux_reg1);
+            x_fop(a, 0x59, FREG_T1, FREG_T1, FREG_T1);
+            x_fop(a, 0x59, oldn, oldn, ai->res_reg);        /* oldn reg now holds denom */
+            x_fop(a, 0x5E, FREG_T1, FREG_T1, oldn);
+            x_fop(a, 0x58, ai->aux_reg2, ai->aux_reg2, FREG_T1);
+            emit_check_f8_finite(a, ai->aux_reg2);
+            df_release_use(g, rp, ai->val_node);
+        }
+    }
+
+    /* Phase 3: Atomic Commit — all guards & overflow checks passed! */
+    for (int i = 0; i < g->naggs; i++)
+    {
+        DfAggItem *ai = &g->aggs[i];
+        uint32_t pg_off = (uint32_t)(ai->transno * sizeof(AggStatePerGroupData));
+
+        if (ai->kind == DAGG_INT8INC || ai->kind == DAGG_INT4_SUM)
+            x_mov_mr(a, 1, REG_PG, pg_off + (uint32_t) offsetof(AggStatePerGroupData, transValue), ai->res_reg);
+        else if (ai->kind == DAGG_FLOAT8_SUM)
+            x_movsd_store(a, REG_PG, pg_off + (uint32_t) offsetof(AggStatePerGroupData, transValue), ai->res_reg);
+        else if (ai->kind == DAGG_FLOAT8_AVG)
+        {
+            x_movsd_store(a, ai->arr_reg, 24, ai->res_reg);
+            x_movsd_store(a, ai->arr_reg, 32, ai->aux_reg1);
+            x_movsd_store(a, ai->arr_reg, 40, ai->aux_reg2);
+        }
+    }
+
+    if (a->stksave)
+        x_restore_sp(a);
+    x_alu_rr(a, OP_XOR, 0, REG_SCR1, REG_SCR1);
+    x_ret(a);
+}
+
+/* ============================================================================
+ * Pass 1.9: detect graphs whose guards can fire after the argument registers
+ * have been recycled (overflow / finite / NaN / zero-div / any aggregate row).
+ * Those need the 16-byte entry spill of rdi/rsi so the cold trampoline can
+ * restore (state, econtext) for the Tier 1 fallback.
+ * ============================================================================ */
+static bool
+df_walk_spill(DfGraph *g, int16_t nid, bool visited[DF_MAX_NODES])
+{
+    if (nid < 0 || nid >= g->nnodes || visited[nid])
+        return false;
+    visited[nid] = true;
+    DfNode *n = &g->nodes[nid];
+    switch (n->op)
+    {
+        case DF_I4_ADD: case DF_I4_SUB: case DF_I4_MUL:
+        case DF_I8_ADD: case DF_I8_SUB: case DF_I8_MUL:
+        case DF_F8_ADD: case DF_F8_SUB: case DF_F8_MUL: case DF_F8_DIV:
+        case DF_F8_CMP:
+        case DF_F8_RANGE:
+            return true;
+        case DF_I4_RANGE:
+            return df_walk_spill(g, n->a, visited);
+        case DF_I4_CMP: case DF_I8_CMP: case DF_I48_CMP: case DF_I84_CMP:
+            return df_walk_spill(g, n->a, visited) || df_walk_spill(g, n->b, visited);
+        default:
+            return false;
+    }
+    return false;
+}
+
+static bool
+df_graph_needs_arg_spill(DfGraph *g, bool is_qual)
+{
+    bool visited[DF_MAX_NODES];
+
+    /* Aggregates always have at least one overflow / init guard after phase 1 */
+    if (!is_qual)
+        return true;
+
+    memset(visited, 0, sizeof(visited));
+    for (int i = 0; i < g->nquals; i++)
+        if (df_walk_spill(g, g->quals[i], visited))
+            return true;
+    return false;
+}
+
+/* ============================================================================
+ * Public Entry Point: Try Tier 2 Dataflow Compilation (~5–15 us)
+ * ============================================================================ */
+bool
+cpjit_try_compile_dataflow(CpJitContext *ctx,
+                           ExprState *state,
+                           uint8_t *tier1_fallback)
+{
+    if (!tier1_fallback || !(ctx->base.flags & PGJIT_DEFORM))
+        return false;
+
+    DfGraph g;
+    bool is_qual = false, is_agg = false;
+    if (!df_lift_expr(state, &g, &is_qual, &is_agg))
+        return false;
+
+    if (is_qual)
+        df_fuse_qual_ranges(&g);
+
+    bool stksave = df_graph_needs_arg_spill(&g, is_qual);
+
+    df_compute_uses(&g, is_qual);
+
+    DfAsm a;
+    memset(&a, 0, sizeof(a));
+    a.fail_off = -1;
+    a.stksave = stksave;
+    DfRegPool rp;
+
+    uint32_t gpr_mask = 0x00000FC0U;                /* rdi, rsi, r8, r9, r10, r11 */
+    if (g.uses_fp_check)
+        gpr_mask &= ~(1U << REG_MASK);              /* rsi pinned to inf-mask  */
+    if (!is_qual)
+        gpr_mask &= ~(1U << REG_PG);                /* r8 pinned to pergroups  */
+    rp_init(&rp, gpr_mask, X86_FPR_POOL);
+
+    if (stksave)
+        x_save_args(&a);
+
+    if (is_qual)
+        emit_qual_fn(&a, &g, &rp);
+    else
+        emit_agg_fn(&a, &g, &rp);
+
+    if (a.overflow || rp.oom)
+        return false;
+
+    /* Append cold fallback trampoline: (optional arg reload), jmp via literal.
+     * fb_tramp_off MUST be the start of the reload sequence (or the jmp when
+     * there is nothing to reload), because every failure branch targets it.
+     * If we pointed past the reload, the C fallback would run with the 16-byte
+     * spill still on the stack and return to the saved rdi instead of the
+     * caller's return address. */
+    int fb_tramp_off = a.ncode;
+    if (a.stksave)
+    {
+        static const uint8_t r1[] = {0x48, 0x8B, 0x3C, 0x24};           /* mov rdi, [rsp] */
+        static const uint8_t r2[] = {0x48, 0x8B, 0x74, 0x24, 0x08};     /* mov rsi, [rsp+8] */
+        x_put(&a, r1, 4);
+        x_put(&a, r2, 5);
+        x_restore_sp(&a);
+    }
+    x_jmp_lit(&a, (uint16_t) x_add_lit(&a, (uint64_t)(uintptr_t) tier1_fallback));
+
+    if (a.overflow)
+        return false;
+
+    /* Pad code so the literal pool sits 8-byte aligned */
+    while (a.ncode & 7)
+    {
+        const uint8_t nop = 0x90;
+        x_put(&a, &nop, 1);
+    }
+    if (a.overflow)
+        return false;
+    int lit_base_off = a.ncode;
+
+    /* Patch all fallback, fail and literal-pool fixups */
+    for (int i = 0; i < a.nfixups; i++)
+    {
+        DfFixup *fx = &a.fixups[i];
+        if (fx->off + 4 > (uint16_t) a.ncode)
+            continue;
+        int32_t rel;
+        switch (fx->kind)
+        {
+            case FXJ_FALLBACK:
+                rel = (int32_t)(fb_tramp_off - (fx->off + 4));
+                break;
+            case FXJ_FAIL:
+                if (a.fail_off < 0)
+                    continue;
+                rel = (int32_t)(a.fail_off - (fx->off + 4));
+                break;
+            case FXJ_LIT:
+                rel = (int32_t)(lit_base_off + (int) fx->aux * 8 - (fx->off + 4));
+                break;
+            default:
+                continue;
+        }
+        memcpy(a.code + fx->off, &rel, 4);
+    }
+
+    size_t code_bytes = (size_t) a.ncode;
     size_t lit_bytes  = (size_t) a.nlits * 8;
     size_t total_bytes = code_bytes + lit_bytes;
 

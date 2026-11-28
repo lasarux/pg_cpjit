@@ -667,7 +667,7 @@ cpjit_compile_expr_impl(CpJitContext *ctx, ExprState *state)
     state->evalfunc = (ExprStateEvalFunc) code;
     state->evalfunc_private = ctx;
 
-    if (nsteps >= 5)
+    if (cpjit_tier2_enabled && nsteps >= 5)
         cpjit_try_compile_dataflow(ctx, state, code);
 
     INSTR_TIME_SET_CURRENT(t_end);

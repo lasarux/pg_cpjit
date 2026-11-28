@@ -9,6 +9,7 @@
 #include "fmgr.h"
 #include "jit/jit.h"
 #include "nodes/execnodes.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
 
 #include "batch_scan.h"
@@ -16,11 +17,23 @@
 
 PG_MODULE_MAGIC;
 
+/* Tier 2 dataflow upgrade enable flag (GUC: pg_cpjit.tier2) */
+bool cpjit_tier2_enabled = true;
+
 /* Standard extension init (runs via shared_preload_libraries = 'pg_cpjit' or LOAD 'pg_cpjit') */
 PGDLLEXPORT void
 _PG_init(void)
 {
     cpjit_batch_scan_init();
+
+    DefineCustomBoolVariable("pg_cpjit.tier2",
+                             "Enable Tier 2 dataflow code generation for non-trivial expressions.",
+                             NULL,
+                             &cpjit_tier2_enabled,
+                             true,
+                             PGC_USERSET,
+                             0,
+                             NULL, NULL, NULL);
 }
 
 /* Track active contexts so reset_after_error can release leaked slabs cleanly */

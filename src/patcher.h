@@ -16,4 +16,7 @@ typedef struct CpJitContext
 
 bool cpjit_compile_expr_impl(CpJitContext *ctx, ExprState *state);
 
+/* Defined in pg_cpjit.c; GUC: pg_cpjit.tier2 */
+extern bool cpjit_tier2_enabled;
+
 #endif /* PG_CPJIT_PATCHER_H */

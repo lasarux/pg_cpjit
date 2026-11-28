@@ -84,6 +84,19 @@ static inline uint64x2_t neon_not_u64(uint64x2_t v)
 
 /* 0 = scalar only, 4 = AVX2 (4 u64/f64 lanes), 8 = AVX-512 (8 u64/f64 lanes) */
 static int cb_simd_level = 0;
+static int cb_simd_level_auto = 0;
+/* Optional user-set override: -1 = auto-detect (default), else 0/4/8. */
+static int cpjit_simd_level_guc = -1;
+
+static void
+cpjit_simd_level_assign(int newval, void *extra)
+{
+    (void) extra;
+    if (newval == 0 || newval == 4 || newval == 8)
+        cb_simd_level = newval;
+    else
+        cb_simd_level = cb_simd_level_auto;
+}
 #else
 #define CPJIT_HAVE_X86SIMD 0
 #endif
@@ -939,10 +952,11 @@ cb_init_simd_level(void)
         __builtin_cpu_supports("avx512dq") &&
         __builtin_cpu_supports("avx512vl") &&
         (xcr0 & 0xE6U) == 0xE6U)
-        cb_simd_level = 8;                      /* full AVX-512 (incl. VBMI2) state enabled */
+        cb_simd_level_auto = 8;                 /* full AVX-512 (incl. VBMI2) state enabled */
     else if (__builtin_cpu_supports("avx2") && (xcr0 & 0x6U) == 0x6U)
-        cb_simd_level = 4;                      /* YMM state enabled */
+        cb_simd_level_auto = 4;                 /* YMM state enabled */
     /* else: scalar only */
+    cb_simd_level = cb_simd_level_auto;
 }
 
 /* ---- Small shared helpers ---- */
@@ -3384,7 +3398,8 @@ cpjit_batch_scan_init(void)
 
 #if CPJIT_HAVE_X86SIMD
     cb_init_simd_level();
-    /* Debug knob: CBPJIT_SIMD_LEVEL={0,4,8} forces a specific vector ISA */
+    /* Debug knob: CBPJIT_SIMD_LEVEL={0,4,8} forces a specific vector ISA.
+     * PG 18 clears backend environments, so a GUC is the reliable override. */
     if (getenv("CBPJIT_SIMD_LEVEL"))
     {
         int lv = atoi(getenv("CBPJIT_SIMD_LEVEL"));
@@ -3392,6 +3407,15 @@ cpjit_batch_scan_init(void)
             cb_simd_level = lv;
     }
 #endif
+
+    DefineCustomIntVariable("pg_cpjit.simd_level",
+                             "Force Tier 3 vector ISA level: 0=scalar, 4=AVX2, 8=AVX-512 (-1=auto).",
+                             NULL,
+                             &cpjit_simd_level_guc,
+                             -1, -1, 8,
+                             PGC_USERSET,
+                             0,
+                             NULL, cpjit_simd_level_assign, NULL);
 
     DefineCustomBoolVariable("pg_cpjit.batch_scan",
                              "Enable Tier 3 Page-Batch CustomScan + NEON SIMD aggregate engine.",
@@ -3401,6 +3425,11 @@ cpjit_batch_scan_init(void)
                              PGC_USERSET,
                              0,
                              NULL, NULL, NULL);
+
+#if CPJIT_HAVE_X86SIMD
+    if (cpjit_simd_level_guc == 0 || cpjit_simd_level_guc == 4 || cpjit_simd_level_guc == 8)
+        cb_simd_level = cpjit_simd_level_guc;
+#endif
 
     RegisterCustomScanMethods(&cp_batch_scan_methods);
 
