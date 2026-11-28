@@ -97,15 +97,24 @@ PGDLLEXPORT void _PG_jit_provider_init(JitProviderCallbacks *cb)
 
 ---
 
-## 5. Tier 2 Architecture: FPGA-Inspired Dataflow Compilation (Next Tier)
+## 5. Tier 2 Architecture: FPGA-Inspired Dataflow Compiler (`src/dataflow.c`)
 
 1-to-1 Copy-and-Patch still routes intermediate values through PostgreSQL's memory mailboxes (`slot->tts_values[]`, `fcinfo->args[]`, `state->resvalue`/`resnull`) and materializes 64-bit pointers per step.
 
-The Tier 2 **Dataflow Backend** (`src/dataflow.c`) applies four hardware-synthesis techniques inspired by PyFabric directly to PostgreSQL's `ExprState` DAG:
+The Tier 2 **Dataflow Backend** (`src/dataflow.c`, ARM64) applies four hardware-synthesis techniques inspired by PyFabric directly to PostgreSQL's `ExprState` DAG, upgrading hot `QUAL` and `Agg` expressions in **~5–10 µs** on top of Tier 1:
 
-1. **Wire Routing (Dataflow DAG → Registers + CSE)**: Treats `op->resvalue` / `fcinfo->args[]` pointers as DAG wires, deduplicates common subexpressions (e.g., `l_extendedprice * (1.0 - l_discount)` in TPC-H Q1), and routes values through ARM64 registers (`x9–x15`, `d0–d7`, `d16–d31`) instead of RAM.
-2. **On-Demand Direct Tuple Slicing**: Loads only the columns actually referenced directly from `HeapTupleHeader + t_hoff` guarded by a single upfront `!HEAP_HASNULL` check — skipping all unused columns on rows rejected by a filter.
-3. **Branchless MUX / LUT Predicates**: Compiles multi-predicate `AND` filter chains into branchless `CCMP` / `FCCMP` / `CSET` + `AND` sequences to eliminate branch misprediction stalls on mid-selectivity predicates.
-4. **DSP / FMA Fusion**: Fuses `mul + add` and `mul + agg_sum` (e.g., `sum(l_extendedprice * l_discount)`) into hardware `FMADD` / `MADD` instructions updating `pergroup->transValue` directly in place.
-
-Any expression outside the fast dataflow subset falls back transparently to the Tier 1 Copy-and-Patch compiler (and from there to `ExecInterpExpr`), preserving 100% PostgreSQL SQL compatibility.
+1. **Wire Routing + Hash-Consing CSE + Live-Range Register Recycling**:
+   - Treats `op->resvalue` and `fcinfo->args[]` addresses as DAG wires (automatically capturing PostgreSQL's pre-folded `fc->args[]` constants from `ExecInitFunc`).
+   - Interns `(op, subop, lhs, rhs, imm64)` to deduplicate shared column loads and subexpressions (e.g., `l_extendedprice * (1.0 - l_discount)` in TPC-H Q1 is computed once and fanned out across multiple aggregates).
+   - Tracks per-node consumer refcounts (`uses`) and recycles dead registers into caller-saved bitmasks (`x6–x13`, `d0–d7`, `d16–d27`) — keeping both `QUAL` and `AGG` functions **100% leaf (zero stack frame, zero spills)**!
+   - Hoists constants and pointers into an 8-byte-aligned PC-relative literal pool (`LDR Xt/Dt, #pc_rel` = 1 instruction instead of 4 `MOVZ`/`MOVK` instructions).
+2. **On-Demand Direct Tuple Slicing (BRAM-Style)**:
+   - Emits one upfront fast-path guard checking `TTSOpsBufferHeapTuple || TTSOpsHeapTuple`, `tup != NULL`, `!HEAP_HASNULL`, and `tup_natts >= max_attnum`.
+   - Loads each column lazily from `[tp, #col_off]` right before its first consuming predicate. In TPC-H Q6, ~85% of rows fail the `l_shipdate` range check after loading **4 bytes**, skipping the remaining 12 columns and all `slot->tts_values[]` writes completely.
+3. **Branchless MUX / LUT Range Fusion**:
+   - `df_fuse_qual_ranges()` fuses adjacent same-column range checks into single-branch forms: `int4`/`date` `[lo, hi)` becomes a 2-instruction unsigned wrap check `(uint32)(x - lo) < (hi - lo)`, and `float8` `[lo, hi]` becomes a branchless `FCMP` + `FCCMP` pair (with `b.vs` fallback for PostgreSQL's exact NaN total order).
+4. **Transactional DSP / PerGroup Aggregate Fusion (3-Phase Clock Model)**:
+   - **Phase 1 (Guard)**: Verifies tuple header, `all_pergroups[setoff] != NULL`, and that every `pergroup[transno]` is initialized (`transValueIsNull == 0 && noTransValue == 0`, plus uncompressed 1D `ArrayType` with `N > 0.0` for `AVG(float8)`). Row #1 of each group falls back cleanly to Tier 1.
+   - **Phase 2 (Compute)**: Evaluates the CSE wire DAG and computes every aggregate's new state (`COUNT`, `SUM(int4)`, `SUM(float8)`, and exact Youngs-Cramer `{N, Sx, Sxx}` for `AVG`/`STDDEV`/`VARIANCE`) purely in registers, checking all signed overflows and `!isfinite` before touching memory.
+   - **Phase 3 (Commit)**: Atomically writes all updated `pergroup` states and returns `0`.
+   - Because `x0, x1, x2` (`state, econtext, isNull`) are never clobbered on the fast path and no mutations occur before Phase 3, **any** edge case (NULLs, first row of group, virtual/minimal slots, NaN, overflow) executes a 1-instruction atomic tail-jump to the Tier 1 Copy-and-Patch fallback with zero partial state corruption!

@@ -44,13 +44,16 @@ build/jit_mem.o: src/jit_mem.c src/jit_mem.h | build
 build/deform.o: src/deform.c src/deform.h | build
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-build/patcher.o: src/patcher.c src/patcher.h src/jit_mem.h src/deform.h build/stencils_gen.h | build
+build/dataflow.o: src/dataflow.c src/dataflow.h src/patcher.h src/deform.h | build
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+build/patcher.o: src/patcher.c src/patcher.h src/dataflow.h src/jit_mem.h src/deform.h build/stencils_gen.h | build
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 build/pg_cpjit.o: src/pg_cpjit.c src/patcher.h src/jit_mem.h src/deform.h | build
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(TARGET): build/pg_cpjit.o build/patcher.o build/jit_mem.o build/deform.o
+$(TARGET): build/pg_cpjit.o build/patcher.o build/dataflow.o build/jit_mem.o build/deform.o
 	$(CC) $(SHLIB_LDFLAGS) -o $@ $^
 
 install: $(TARGET)

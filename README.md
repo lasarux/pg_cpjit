@@ -1,10 +1,12 @@
-# pg_cpjit — Microsecond Copy-and-Patch JIT Provider for PostgreSQL
+# pg_cpjit — Microsecond Copy-and-Patch + FPGA Dataflow JIT Provider for PostgreSQL
 
-**`pg_cpjit`** is a standalone, **75 KB**, **zero-LLVM** pluggable `jit_provider` for PostgreSQL 16–18 (tested live on **PostgreSQL 18.7** on Apple Silicon ARM64, with Linux ELF ARM64 & x86-64 extractor/patcher support).
+**`pg_cpjit`** is a standalone, **91 KB**, **zero-LLVM** pluggable `jit_provider` for PostgreSQL 16–18 (tested live on **PostgreSQL 18.7** on Apple Silicon ARM64, with Linux ELF ARM64 & x86-64 Copy-and-Patch support).
 
-Instead of embedding a ~100 MB LLVM toolchain that spends **10–100 ms** compiling SQL expressions, `pg_cpjit` compiles PostgreSQL's `ExprState` bytecode (`ExprEvalStep[]`) into native machine code in **1–5 microseconds** using **Copy-and-Patch** — pre-compiled `-O3` machine-code stencils concatenated linearly and patched in two O(N) passes with zero IR construction, zero register allocation at query time, and zero external runtime dependencies.
+Instead of embedding a ~100 MB LLVM toolchain that spends **10–100 ms** compiling SQL expressions, `pg_cpjit` uses a **two-tier microsecond compiler**:
+- **Tier 1 (Copy-and-Patch, `1–5 µs`)**: Pre-compiled `-O3` machine-code stencils (83 stencils, 11 KB) stitched linearly with zero IR construction — handles arbitrary SQL expressions, joins, `CASE`, `ScalarArrayOp`, PL/pgSQL, and `ereport` unwinding.
+- **Tier 2 (FPGA-Inspired Dataflow DAG Compiler, `9–13 µs`, ARM64)**: Lifts hot `QUAL` filters and `Agg` transition expressions into a wire-routed register DAG with hash-consing CSE, on-demand raw `HeapTuple` column slicing, branchless `FCCMP`/unsigned-range predicates, and transactional leaf `COUNT`/`SUM`/`AVG` (Youngs-Cramer) aggregate updates — using Tier 1 as a 1-instruction atomic fallback for NULLs, group init, NaN, and overflow.
 
-> **Why this matters**: Stock Homebrew PostgreSQL 18.7 doesn't even ship with LLVM (`USE_LLVM` is undefined), yet exports the pluggable `jit_provider` hook. `pg_cpjit` brings JIT compilation to builds without LLVM and lowers the safe `jit_above_cost` threshold all the way down to `0` — eliminating LLVM's catastrophic OLTP latency spikes on dynamic/one-shot SQL.
+> **Why this matters**: Stock Homebrew PostgreSQL 18.7 doesn't even ship with LLVM (`USE_LLVM` is undefined), yet exports the pluggable `jit_provider` hook. `pg_cpjit` delivers up to **2.85×** analytical speedups on stock builds without LLVM while keeping `jit_above_cost = 0` safe for OLTP and dynamic SQL (**2 µs** compile latency, **99.4% `pgbench -S` parity**).
 
 ---
 
@@ -14,25 +16,25 @@ Measured on an isolated local PostgreSQL 18.7 cluster (`shared_buffers = 512MB`,
 
 ### 1. Analytical Queries (1,000,000 rows, `jit_above_cost = 0`)
 
-| Query | PG 18.7 Interp (ms) | `pg_cpjit` (ms) | Speedup | JIT Compile Time | Functions |
+| Query | PG 18.7 Interp | Tier 1 (Copy-and-Patch) | **Tier 2 (FPGA Dataflow)** | Speedup | JIT Compile |
 |---|---:|---:|---:|---:|---:|
-| **TPC-H Q6** (filter + `float8` mul + `SUM`) | 49.86 | **36.56** | **1.36×** | **4.0 µs** | 3 |
-| **TPC-H Q1** (filter + 7 aggs + `GROUP BY`) | 199.98 | **158.39** | **1.26×** | **5.0 µs** | 3 |
-| **Heavy Expr Filter + Int4/Float8 Arith** | 82.42 | **67.06** | **1.23×** | **5.0 µs** | 3 |
-| **Wide Deform 13-Col Aggregate** | 115.99 | **91.24** | **1.27×** | **4.0 µs** | 3 |
+| **TPC-H Q6** (filter + `float8` mul + `SUM`) | 50.66 ms | 36.56 ms (1.36×) | **17.79 ms** | **2.85×** | **9.0 µs** (3 funcs) |
+| **TPC-H Q1** (filter + 7 aggs + `GROUP BY`) | 201.63 ms | 158.39 ms (1.26×) | **132.11 ms** | **1.53×** | **13.0 µs** (3 funcs) |
+| **Heavy Expr Filter + Int4/Float8 Arith** | 82.70 ms | 67.06 ms (1.23×) | **38.03 ms** | **2.17×** | **11.0 µs** (3 funcs) |
+| **Wide Deform 13-Col Aggregate** | 119.36 ms | 91.24 ms (1.27×) | **53.06 ms** | **2.25×** | **10.0 µs** (3 funcs) |
 
 ### 2. OLTP & Dynamic One-Shot SQL (`jit_above_cost = 0`)
 
 | Workload | `jit = off` | `pg_cpjit` (`jit_above_cost = 0`) | Notes |
 |---|---:|---:|---|
-| **500 Dynamic Uncached Queries** (varying literals) | 10.0 µs/query | **8.0 µs/query** | **1.0 µs median / 2.0 µs p99** compile time (3 funcs/query) |
-| **`pgbench -S`** (4 clients, 8s, 500k rows) | 69,046 TPS (0.058 ms) | **73,907 TPS (0.054 ms)** | Zero OLTP regression (~parity; LLVM collapses TPS at `jit_above_cost=0`) |
+| **500 Dynamic Uncached Queries** (varying literals) | 10.0 µs/query | **10.0 µs/query** | **2.0 µs median / 5.0 µs p99** compile time (3 funcs/query) |
+| **`pgbench -S`** (4 clients, 8s, 500k rows) | 67,098 TPS (0.060 ms) | **66,716 TPS (0.060 ms)** | **99.4% parity** — zero OLTP regression at `jit_above_cost = 0` |
 
 ### 3. Binary Footprint & Dependencies
 
 ```text
 $ ls -lh pg_cpjit.dylib
--rwxr-xr-x  75K  pg_cpjit.dylib
+-rwxr-xr-x  91K  pg_cpjit.dylib
 
 $ otool -L pg_cpjit.dylib
 pg_cpjit.dylib:
@@ -71,7 +73,8 @@ Query time (per ExprState, ~1–5 µs):
 | `src/pg_cpjit.c` | `PG_MODULE_MAGIC`, `_PG_jit_provider_init`, `CpJitContext` lifecycle, `JitInstrumentation` |
 | `src/stencils.c` | 83 pure-C stencils (`musttail`, opaque `asm` hole barriers preventing constant-folding) |
 | `tools/extract_stencils.py` | Mach-O ARM64 & ELF ARM64/x86-64 extractor, strips fall-through tail jumps, asserts balanced `hw=0..3` holes |
-| `src/patcher.c` | Two-pass O(N) compiler, hot built-in OID matcher (`int4`/`int8`/`float8`/`date`/`timestamp`, `COUNT`/`SUM`), exact `ereport` overflow helpers, clean fallback to `ExecInterpExpr` |
+| `src/patcher.c` | Two-pass O(N) Tier 1 compiler, hot built-in OID matcher, exact `ereport` overflow helpers, Tier 2 handoff, clean fallback to `ExecInterpExpr` |
+| `src/dataflow.c` | Tier 2 FPGA-inspired ARM64 Dataflow DAG compiler (wire-routed CSE, refcount reg recycling, on-demand raw tuple slicing, branchless `FCCMP`/range fusion, transactional `COUNT`/`SUM`/`AVG`) |
 | `src/deform.c` | Specialized fixed-width `NOT NULL` heap-tuple deformer with seamless resume into `slot_getsomeattrs_int()` |
 | `src/jit_mem.c` | Dual-OS W^X slab manager (`MAP_JIT` + `pthread_jit_write_protect_np` on macOS; `mprotect` on Linux) with 4-slab backend recycle cache |
 | `tests/run_pg_tests.py` | 29 live PostgreSQL 18.7 differential tests (`jit=off` vs `pg_cpjit`) + `ereport` unwinding + `EXPLAIN (ANALYZE)` |

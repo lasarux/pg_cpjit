@@ -269,11 +269,22 @@ DIFF_TESTS = [
      "SELECT id, pl_add_twice(a, 7), txt FROM t_nullable WHERE txt LIKE 'row_1%' AND a IS NOT NULL ORDER BY id LIMIT 20"),
     ("correlated_subquery",
      "SELECT f.id, (SELECT max(n.a) FROM t_nullable n WHERE n.grp = f.grp) FROM t_fixed f WHERE f.id <= 15 ORDER BY f.id"),
-    # 7. TPC-H Q6-style expression
+    # 7. TPC-H Q6-style & Q1-style + AVG/STDDEV/VARIANCE (exercises Tier 2 Dataflow + CSE + Range + Youngs-Cramer)
     ("tpch_q6_style",
      "SELECT round(sum(d * e)::numeric, 4), count(*) FROM t_fixed "
      "WHERE dt >= DATE '1994-01-01' AND dt < DATE '1995-01-01' "
      "AND e >= 2.0 AND e <= 10.0 AND a < 200"),
+    ("agg_float8_avg_stddev",
+     "SELECT grp, count(*), sum(a), round(sum(d)::numeric, 4), "
+     "round(avg(d)::numeric, 6), round(stddev(d)::numeric, 6), round(variance(d)::numeric, 6) "
+     "FROM t_fixed WHERE dt >= DATE '1994-01-01' AND dt < DATE '1996-01-01' "
+     "AND d >= -25.0 AND d <= 25.0 GROUP BY grp ORDER BY grp"),
+    ("tpch_q1_style",
+     "SELECT grp % 4, count(*), round(sum(d)::numeric, 4), round(sum(e)::numeric, 4), "
+     "round(sum(d * (1.0 - e * 0.01))::numeric, 4), "
+     "round(sum(d * (1.0 - e * 0.01) * (1.0 + e * 0.005))::numeric, 4), "
+     "round(avg(d)::numeric, 6), round(avg(e)::numeric, 6) "
+     "FROM t_fixed WHERE dt <= DATE '1997-01-01' GROUP BY grp % 4 ORDER BY grp % 4"),
 ]
 
 ERROR_TESTS = [

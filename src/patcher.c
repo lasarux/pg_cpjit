@@ -4,6 +4,7 @@
  * machine code in ~5–25 microseconds with zero LLVM dependency!
  * ============================================================================ */
 #include "patcher.h"
+#include "dataflow.h"
 #include "deform.h"
 #include "stencils_gen.h"
 
@@ -509,7 +510,7 @@ plan_step(CpJitContext *ctx, ExprState *state, ExprEvalStep *op, CpStepPlan *p)
 
             /* Fast-path inlined COUNT(*)/COUNT(col) = int8inc / int8inc_any */
             if (opcode == EEOP_AGG_PLAIN_TRANS_STRICT_BYVAL &&
-                (fn_oid == F_INT8INC || fn_oid == 2804 /* F_INT8INC_ANY */))
+                (fn_oid == F_INT8INC || fn_oid == F_INT8INC_ANY))
             {
                 p->stencil = ST_AGG_TRANS_INT8INC;
                 p->holes[0] = (uint64_t) op->d.agg_trans.setoff * sizeof(AggStatePerGroup);
@@ -517,8 +518,8 @@ plan_step(CpJitContext *ctx, ExprState *state, ExprEvalStep *op, CpStepPlan *p)
                 p->holes[2] = (uint64_t)(uintptr_t) cpjit_err_int8_ovf;
                 return true;
             }
-            /* Fast-path inlined SUM(int4) -> int8 (F_INT4_SUM = 1840, non-strict BYVAL) */
-            if (opcode == EEOP_AGG_PLAIN_TRANS_BYVAL && fn_oid == 1840 /* int4_sum */)
+            /* Fast-path inlined SUM(int4) -> int8 (F_INT4_SUM = 1841, non-strict BYVAL) */
+            if (opcode == EEOP_AGG_PLAIN_TRANS_BYVAL && fn_oid == F_INT4_SUM)
             {
                 p->stencil = ST_AGG_TRANS_INT4_SUM;
                 p->holes[0] = (uint64_t) op->d.agg_trans.setoff * sizeof(AggStatePerGroup);
@@ -654,13 +655,16 @@ cpjit_compile_expr_impl(CpJitContext *ctx, ExprState *state)
     if (plans != stack_plans)
         pfree(plans);
 
+    /* Install Tier 1 Copy-and-Patch function first, then attempt Tier 2 FPGA
+     * Dataflow upgrade (using Tier 1 `code` as its zero-cost atomic fallback!). */
+    state->evalfunc = (ExprStateEvalFunc) code;
+    state->evalfunc_private = ctx;
+
+    cpjit_try_compile_dataflow(ctx, state, code);
+
     INSTR_TIME_SET_CURRENT(t_end);
     ctx->base.instr.created_functions++;
     INSTR_TIME_ACCUM_DIFF(ctx->base.instr.generation_counter, t_gen, t_start);
     INSTR_TIME_ACCUM_DIFF(ctx->base.instr.emission_counter, t_end, t_gen);
-
-    /* Install compiled native ARM64/x86-64 function directly as state->evalfunc! */
-    state->evalfunc = (ExprStateEvalFunc) code;
-    state->evalfunc_private = ctx;
     return true;
 }

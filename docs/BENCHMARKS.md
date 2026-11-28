@@ -18,28 +18,28 @@ All benchmarks are reproducible via `make bench` (`bench/bench_pg_cpjit.py`) on 
 
 ---
 
-## 2. Tier 1 Results (1-to-1 Copy-and-Patch, Commit `3bcbecc`)
+## 2. Tier 1 vs. Tier 2 Results (1,000,000 rows, single-core, median of 7 runs)
 
-### Analytical Queries (1,000,000 rows, single-core, median of 7 interleaved runs)
-
-| Query | PG 18.7 Interp (ms) | `pg_cpjit` (ms) | Speedup | JIT Compile Time | Compiled Funcs |
+| Query | PG 18.7 Interp | Tier 1 (Copy-and-Patch) | **Tier 2 (FPGA Dataflow)** | Tier 2 Speedup | Tier 2 JIT Compile |
 |---|---:|---:|---:|---:|---:|
-| **TPC-H Q6** (filter + `float8` mul + `SUM`) | 49.86 | **36.56** | **1.36×** | **4.0 µs** | 3 |
-| **TPC-H Q1** (filter + 7 aggs + `GROUP BY`) | 199.98 | **158.39** | **1.26×** | **5.0 µs** | 3 |
-| **Heavy Expr Filter + Int4/Float8 Arith** | 82.42 | **67.06** | **1.23×** | **5.0 µs** | 3 |
-| **Wide Deform 13-Col Aggregate** | 115.99 | **91.24** | **1.27×** | **4.0 µs** | 3 |
+| **TPC-H Q6** (filter + `float8` mul + `SUM`) | 50.66 ms | 36.56 ms (1.36×, 4 µs) | **17.79 ms** | **2.85×** | **9.0 µs** (3 funcs) |
+| **TPC-H Q1** (filter + 7 aggs + `GROUP BY`) | 201.63 ms | 158.39 ms (1.26×, 5 µs) | **132.11 ms** | **1.53×** | **13.0 µs** (3 funcs) |
+| **Heavy Expr Filter + Int4/Float8 Arith** | 82.70 ms | 67.06 ms (1.23×, 5 µs) | **38.03 ms** | **2.17×** | **11.0 µs** (3 funcs) |
+| **Wide Deform 13-Col Aggregate** | 119.36 ms | 91.24 ms (1.27×, 4 µs) | **53.06 ms** | **2.25×** | **10.0 µs** (3 funcs) |
 
 ### OLTP & Dynamic Uncached SQL (`jit_above_cost = 0`)
 
-| Workload | `jit = off` | `pg_cpjit` (`jit_above_cost = 0`) | Compile Latency |
+| Workload | `jit = off` | `pg_cpjit` Tier 2 (`jit_above_cost = 0`) | Compile Latency |
 |---|---:|---:|---|
-| **500 Dynamic One-Shot Queries** | 10.0 µs/query | **8.0 µs/query** | **1.0 µs median / 2.0 µs p99** (3 funcs/query) |
-| **`pgbench -S`** (4 clients, 8s, 500k accounts) | 69,045.9 TPS (0.058 ms) | **73,906.6 TPS (0.054 ms)** | Zero OLTP regression (~parity; +7% within run variance) |
+| **500 Dynamic One-Shot Queries** | 10.0 µs/query | **10.0 µs/query** | **2.0 µs median / 5.0 µs p99** (3 funcs/query) |
+| **`pgbench -S`** (4 clients, 8s, 500k accounts) | 67,098 TPS (0.060 ms) | **66,716 TPS (0.060 ms)** | **99.4% parity** — zero OLTP regression |
 
 ---
 
 ## 3. Reading the Numbers Honestly
 
-- **Why analytical speedup is 1.23×–1.36× in Tier 1**: PostgreSQL's `SeqScan` (`heap_getnextslot`, MVCC visibility, buffer access) remains in C, and Tier 1 stencils still pass intermediate values through `slot->tts_values[]`, `fcinfo->args[]`, and `state->resvalue`.
-- **Why OLTP doesn't regress at `jit_above_cost = 0`**: With the 4-slab backend W^X recycle cache, compiling 3 short OLTP functions takes **1–2 µs** (~10,000× faster than LLVM's 15–80 ms), eliminating the latency cliff that forces production Postgres deployments to disable JIT for OLTP.
-- **Tier 2 target**: Replacing memory-mailbox Copy-and-Patch on hot scalar DAGs with register-routed dataflow compilation + on-demand tuple slicing + branchless `CCMP` predicates + `FMADD` aggregate fusion targets **1.5×–2.2×** on Q6/Q1 while preserving ~5–20 µs compile latency.
+- **Where Tier 2's 2.17×–2.85× jump comes from**:
+  - **TPC-H Q6 (`50.66 ms → 17.79 ms`, `2.85×`)**: On-demand raw `HeapTupleHeader` slicing + unsigned range fusion (`1994-01-01 <= l_shipdate < 1995-01-01`) rejects ~85% of rows after a single 4-byte load without ever touching `slot->tts_values[]`, `fcinfo->args[]`, or the remaining 12 columns.
+  - **Heavy Expr (`82.70 ms → 38.03 ms`, `2.17×`) & Wide Deform (`119.36 ms → 53.06 ms`, `2.25×`)**: Register-routed DAG execution with live-range register recycling + leaf `COUNT`/`SUM` aggregate commits eliminates RAM mailbox bouncing across all 1M rows.
+  - **TPC-H Q1 (`201.63 ms → 132.11 ms`, `1.53×`)**: Saves ~70 ms on 1M rows via CSE-shared `l_extendedprice * (1.0 - l_discount)` and inlined Youngs-Cramer `AVG(float8)`. Remaining ~132 ms is dominated by PostgreSQL's C `HashAggregate` table lookup (`lookup_hash_entry` + key hashing) and `heap_getnextslot` MVCC checks, which lie outside `jit_provider`'s `ExprState` scope.
+- **Why OLTP remains safe at `jit_above_cost = 0`**: Trivial OLTP projections skip Tier 2 in ~50 ns and compile via Tier 1 Copy-and-Patch into a recycled 64 KB W^X slab in **2 µs median / 5 µs p99** (~5,000×–15,000× faster than LLVM).
