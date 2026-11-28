@@ -3399,6 +3399,7 @@ cpjit_batch_scan_init(void)
     }
 #endif
 
+#if CPJIT_HAVE_X86SIMD
     DefineCustomIntVariable("pg_cpjit.simd_level",
                              "Force Tier 3 vector ISA level: 0=scalar, 4=AVX2, 8=AVX-512 (-1=auto).",
                              NULL,
@@ -3407,6 +3408,7 @@ cpjit_batch_scan_init(void)
                              PGC_USERSET,
                              0,
                              NULL, cpjit_simd_level_assign, NULL);
+#endif
 
     DefineCustomBoolVariable("pg_cpjit.batch_scan",
                              "Enable Tier 3 Page-Batch CustomScan + NEON SIMD aggregate engine.",
