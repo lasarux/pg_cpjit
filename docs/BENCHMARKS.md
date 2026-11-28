@@ -80,6 +80,8 @@ Measured on the Linux x86-64 port after the Tier 2 bring-up. `pgbench` scale 5 (
 
 A scan-only variant (`sum(l_extendedprice), sum(l_discount), count(*)` over the same 1M rows) gives the same picture: Tier 3 SIMD 8 is at parity with the interpreter (149.3 vs 149.5 TPS), while `EXPLAIN ANALYZE` reports 9.9 ms vs 52.7 ms — the seq-scan baseline is inflated by per-row instrumentation, so **do not read EXPLAIN timings as TPS**.
 
+Tried and **reverted**: cross-page batching (holding up to 4 pinned pages so `cb_filter_page`/`cb_accum_page` amortize over ~350 rows instead of ~136). It is correct only if the batch counter lives outside the page loop — an initial in-loop counter silently dropped ~75% of rows and failed 4 correctness tests. With the fix it is fully correct (42/42 + 200/200 at all SIMD levels) but gives **no measurable TPS gain** at 1/4/8/16 clients, while pinning extra buffers. The page walk, not filter/accum setup, is the bottleneck on this host.
+
 ### Compiled-code cache (`pg_cpjit.code_cache`)
 
 Because PG 18 rebuilds `ExprState` on every executor start, the provider now caches compiled Tier 2 functions in a backend-local pool (256 entries, round-robin). On a cache hit Tier 1 is still compiled fresh — its code is the cold-fallback target — and the cached Tier 2 copy has its fallback literal re-pointed to that fresh Tier 1 function. This keeps the fallback safe while skipping Tier 2 emission.
