@@ -939,7 +939,7 @@ cb_init_simd_level(void)
         __builtin_cpu_supports("avx512dq") &&
         __builtin_cpu_supports("avx512vl") &&
         (xcr0 & 0xE6U) == 0xE6U)
-        cb_simd_level = 8;                      /* full AVX-512 OS state enabled */
+        cb_simd_level = 8;                      /* full AVX-512 (incl. VBMI2) state enabled */
     else if (__builtin_cpu_supports("avx2") && (xcr0 & 0x6U) == 0x6U)
         cb_simd_level = 4;                      /* YMM state enabled */
     /* else: scalar only */
@@ -1200,6 +1200,112 @@ cb_arith_f64_x86(const double *la, const double *rb, double *dst, int nsel, int 
     return 0;
 }
 
+/* ---- Exact int8 add/sub widened straight to 64-bit lanes (0=add, 1=sub) ----
+ * Overflow detected per lane via the two's-complement tests
+ *   add: (a^r) & (b^r) < 0     sub: (a^b) & (a^r) < 0      (bit-exact) */
+static CB_TARGET_512 int
+cb_arith_i64_512(const int64_t *la, const int64_t *rb, int64_t *dst, int nsel, int op, uint64_t *ovfout)
+{
+    __m512i sgn = _mm512_set1_epi64((int64_t) 0x8000000000000000ULL);
+    uint64_t ovf = 0;
+    int i = 0;
+    for (; i + 8 <= nsel; i += 8)
+    {
+        __m512i wa = _mm512_loadu_si512((const void *) (la + i));
+        __m512i wb = _mm512_loadu_si512((const void *) (rb + i));
+        __m512i wr = (op == 0) ? _mm512_add_epi64(wa, wb) : _mm512_sub_epi64(wa, wb);
+        __m512i m = (op == 0) ? _mm512_and_epi64(_mm512_xor_epi64(wa, wr), _mm512_xor_epi64(wb, wr))
+                              : _mm512_and_epi64(_mm512_xor_epi64(wa, wb), _mm512_xor_epi64(wa, wr));
+        ovf |= _mm512_test_epi64_mask(m, sgn);
+        _mm512_storeu_si512((void *) (dst + i), wr);
+    }
+    *ovfout = ovf;
+    return i;
+}
+
+static CB_TARGET_AVX2 int
+cb_arith_i64_4(const int64_t *la, const int64_t *rb, int64_t *dst, int nsel, int op, uint64_t *ovfout)
+{
+    __m256i sgn = _mm256_set1_epi64x((int64_t) 0x8000000000000000ULL);
+    uint64_t ovf = 0;
+    int i = 0;
+    for (; i + 4 <= nsel; i += 4)
+    {
+        __m256i wa = _mm256_loadu_si256((const __m256i *) (la + i));
+        __m256i wb = _mm256_loadu_si256((const __m256i *) (rb + i));
+        __m256i wr = (op == 0) ? _mm256_add_epi64(wa, wb) : _mm256_sub_epi64(wa, wb);
+        __m256i m = (op == 0) ? _mm256_and_si256(_mm256_xor_si256(wa, wr), _mm256_xor_si256(wb, wr))
+                              : _mm256_and_si256(_mm256_xor_si256(wa, wb), _mm256_xor_si256(wa, wr));
+        ovf |= (_mm256_testz_si256(m, sgn) == 0) ? 1 : 0;
+        _mm256_storeu_si256((void *) (dst + i), wr);
+    }
+    *ovfout = ovf;
+    return i;
+}
+
+static int
+cb_arith_i64_x86(const int64_t *la, const int64_t *rb, int64_t *dst, int nsel, int op, uint64_t *ovfout)
+{
+    *ovfout = 0;
+    if (cb_simd_level == 8)
+        return cb_arith_i64_512(la, rb, dst, nsel, op, ovfout);
+    if (cb_simd_level == 4)
+        return cb_arith_i64_4(la, rb, dst, nsel, op, ovfout);
+    return 0;
+}
+
+/* ---- Exact MIN/MAX over int32 vectors (integer associative; exact) ---- */
+static CB_TARGET_512 int
+cb_minmax_i32_512(const int32_t *v, int n, int ismin, int32_t *part)
+{
+    __m256i acc = ismin ? _mm256_set1_epi32(INT32_MAX) : _mm256_set1_epi32(INT32_MIN);
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+    {
+        __m256i x = _mm256_loadu_si256((const __m256i *) (v + i));
+        acc = ismin ? _mm256_min_epi32(acc, x) : _mm256_max_epi32(acc, x);
+    }
+    __m128i t = ismin ? _mm_min_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1))
+                      : _mm_max_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+    __m128i q = _mm_shuffle_epi32(t, _MM_SHUFFLE(1, 0, 3, 2));
+    t = ismin ? _mm_min_epi32(t, q) : _mm_max_epi32(t, q);
+    q = _mm_shuffle_epi32(t, _MM_SHUFFLE(2, 3, 0, 1));
+    t = ismin ? _mm_min_epi32(t, q) : _mm_max_epi32(t, q);
+    *part = _mm_cvtsi128_si32(t);
+    return i;
+}
+
+static CB_TARGET_AVX2 int
+cb_minmax_i32_4(const int32_t *v, int n, int ismin, int32_t *part)
+{
+    __m256i acc = ismin ? _mm256_set1_epi32(INT32_MAX) : _mm256_set1_epi32(INT32_MIN);
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+    {
+        __m256i x = _mm256_loadu_si256((const __m256i *) (v + i));
+        acc = ismin ? _mm256_min_epi32(acc, x) : _mm256_max_epi32(acc, x);
+    }
+    __m128i t = ismin ? _mm_min_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1))
+                      : _mm_max_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+    __m128i q = _mm_shuffle_epi32(t, _MM_SHUFFLE(1, 0, 3, 2));
+    t = ismin ? _mm_min_epi32(t, q) : _mm_max_epi32(t, q);
+    q = _mm_shuffle_epi32(t, _MM_SHUFFLE(2, 3, 0, 1));
+    t = ismin ? _mm_min_epi32(t, q) : _mm_max_epi32(t, q);
+    *part = _mm_cvtsi128_si32(t);
+    return i;
+}
+
+static int
+cb_minmax_i32_x86(const int32_t *v, int n, int ismin, int32_t *part)
+{
+    if (cb_simd_level == 8)
+        return cb_minmax_i32_512(v, n, ismin, part);
+    if (cb_simd_level == 4)
+        return cb_minmax_i32_4(v, n, ismin, part);
+    *part = v[0];
+    return 0;
+}
+
 #endif /* CPJIT_HAVE_X86SIMD */
 
 static void
@@ -1347,23 +1453,32 @@ cb_eval_dag_vec(const CbDag *dag, const uint8_t *const *ptrs,
 
             case COP_I8_ADD:
             case COP_I8_SUB:
-            case COP_I8_MUL:
             {
                 const int64_t *la = vbufs[n->a].i64;
                 const int64_t *rb = vbufs[n->b].i64;
                 int64_t *dst = vbufs[nid].i64;
-                for (int i = 0; i < nsel; i++)
+                int i = 0;
+#if CPJIT_HAVE_X86SIMD
+                {
+                    uint64_t ovf = 0;
+                    i = cb_arith_i64_x86(la, rb, dst, nsel, (n->op == COP_I8_ADD) ? 0 : 1, &ovf);
+                    if (__builtin_expect(ovf != 0, 0))
+                        cb_err_int8_ovf();
+                }
+#endif
+                for (; i < nsel; i++)
                 {
                     int64_t r;
                     bool ovf = (n->op == COP_I8_ADD) ? __builtin_add_overflow(la[i], rb[i], &r) :
-                               (n->op == COP_I8_SUB) ? __builtin_sub_overflow(la[i], rb[i], &r) :
-                                                       __builtin_mul_overflow(la[i], rb[i], &r);
+                                                       __builtin_sub_overflow(la[i], rb[i], &r);
                     if (__builtin_expect(ovf, 0))
                         cb_err_int8_ovf();
                     dst[i] = r;
                 }
                 break;
             }
+
+            case COP_I8_MUL:
 
             case COP_F8_ADD:
             case COP_F8_SUB:
@@ -1465,6 +1580,7 @@ cb_eval_dag_vec(const CbDag *dag, const uint8_t *const *ptrs,
  * Writes stay in-place (sel compaction), reading each block's source slots
  * before overwriting (out <= i invariant, same as the ARM64 path). */
 
+
 /* ---- CPRED_I32_RANGE ---- */
 static CB_TARGET_512 int
 cb_pred_i32range_512(const uint8_t *const *ptrs, uint16_t *sel, uint16_t off,
@@ -1480,7 +1596,9 @@ cb_pred_i32range_512(const uint8_t *const *ptrs, uint16_t *sel, uint16_t off,
     for (; i + 8 <= nsel; i += 8)
     {
         for (int k = 0; k < 8; k++)
+        {
             memcpy(&tmp[k], ptrs[sel[i + k]] + off, 4);
+        }
         __m512i d = _mm512_sub_epi32(_mm512_loadu_si512((const void *) tmp), vlo);
         __mmask8 m = incl ? _mm512_cmp_epu32_mask(d, vspan, _MM_CMPINT_LE)
                           : _mm512_cmp_epu32_mask(d, vspan, _MM_CMPINT_LT);
@@ -1540,7 +1658,9 @@ cb_pred_f64range_512(const uint8_t *const *ptrs, uint16_t *sel, uint16_t off,
     {
         double tmp[8];
         for (int k = 0; k < 8; k++)
+        {
             memcpy(&tmp[k], ptrs[sel[i + k]] + off, 8);
+        }
         __m512d v = _mm512_loadu_pd(tmp);
         __mmask8 m = _mm512_cmp_pd_mask(v, vlo, _CMP_GE_OQ);
         m &= incl ? _mm512_cmp_pd_mask(v, vhi, _CMP_LE_OQ)
@@ -1596,7 +1716,9 @@ cb_pred_i32const_512(const uint8_t *const *ptrs, uint16_t *sel, uint16_t off,
     for (; i + 8 <= nsel; i += 8)
     {
         for (int k = 0; k < 8; k++)
+        {
             memcpy(&tmp[k], ptrs[sel[i + k]] + off, 4);
+        }
         __m512i v = _mm512_loadu_si512((const void *) tmp);
         __mmask8 m;
         switch (cmp)
@@ -1741,7 +1863,9 @@ cb_pred_f64const_512(const uint8_t *const *ptrs, uint16_t *sel, uint16_t off,
     {
         double tmp[8];
         for (int k = 0; k < 8; k++)
+        {
             memcpy(&tmp[k], ptrs[sel[i + k]] + off, 8);
+        }
         __m512d v = _mm512_loadu_pd(tmp);
         __mmask8 nanm = _mm512_cmp_pd_mask(v, v, _CMP_UNORD_Q);
         if (nanm)
@@ -1814,6 +1938,8 @@ cb_pred_f64const_4(const uint8_t *const *ptrs, uint16_t *sel, uint16_t off,
 }
 
 /* ---- Runtime dispatch wrappers (plain x86-64; call into ISA-targeted kernels) ---- */
+
+
 static int
 cb_pred_i32range_x86(const uint8_t *const *ptrs, uint16_t *sel, uint16_t off,
                      uint32_t lo, uint32_t span, bool incl, int nsel, int in_i,
@@ -2335,10 +2461,23 @@ cb_accum_page(CpBatchScanState *st, const uint8_t *const *ptrs,
                 case CAGG_MAX_I32:
                 {
                     const int32_t *v = agg_bufs[as->val_node].i32;
+                    bool ismin = (as->kind == CAGG_MIN_I32);
                     int32_t cur = acc->has_val ? (int32_t) acc->i64_val : v[0];
-                    for (int i = 0; i < nsel; i++)
+                    int i = 0;
+#if CPJIT_HAVE_X86SIMD
+                    if (cb_simd_level)
                     {
-                        if (as->kind == CAGG_MIN_I32 ? (v[i] < cur) : (v[i] > cur))
+                        int32_t vpart;
+                        i = cb_minmax_i32_x86(v, nsel, ismin, &vpart);
+                        if (!acc->has_val)
+                            cur = vpart;
+                        else
+                            cur = ismin ? (cur < vpart ? cur : vpart) : (cur > vpart ? cur : vpart);
+                    }
+#endif
+                    for (; i < nsel; i++)
+                    {
+                        if (ismin ? (v[i] < cur) : (v[i] > cur))
                             cur = v[i];
                     }
                     acc->i64_val = (int64_t) cur;
@@ -2789,6 +2928,15 @@ cb_run_full_scan(CpBatchScanState *st)
             if (!ItemIdIsNormal(itemid))
                 continue;
             HeapTupleHeader tuphdr = (HeapTupleHeader) PageGetItem(page, itemid);
+
+            /* Prefetch a few tuples ahead: the column gathers below chase
+             * row pointers scattered across the page. */
+            if (__builtin_expect(offnum + 4 <= maxoff, 1))
+            {
+                ItemId nid = PageGetItemId(page, OffsetNumberNext(OffsetNumberNext(OffsetNumberNext(OffsetNumberNext(offnum)))));
+                if (ItemIdIsNormal(nid))
+                    __builtin_prefetch((const char *) PageGetItem(page, nid), 0, 1);
+            }
 
             if (!all_visible)
             {
