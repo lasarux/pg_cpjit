@@ -37,8 +37,42 @@ All benchmarks are reproducible via `make bench` (`bench/bench_pg_cpjit.py`) loc
 
 ---
 
-## 3. Reading the Numbers Honestly
+## 3. x86-64 Linux TPS Matrix (PG 18.7, Debian 13)
+
+Measured on the Linux x86-64 port after the Tier 2 bring-up. `pgbench` scale 5 (500k accounts), `shared_preload_libraries = 'pg_cpjit'`, 3 interleaved × 2s rounds per cell, **mean ± stddev TPS**. Configurations are selected with `PGOPTIONS`; SIMD level is forced via the `pg_cpjit.simd_level` GUC (necessary because PG 18 zeroes backend environments, so the `CBPJIT_SIMD_LEVEL` env knob is ignored in backends).
+
+### `pgbench -S` (point selects, OLTP)
+
+| Config | 1 client | 4 clients | 8 clients | 16 clients |
+|---|---:|---:|---:|---:|
+| Baseline (`jit=off`) | 43,330 ± 143 | 147,173 ± 1,405 | 226,442 ± 1,455 | 272,487 ± 521 |
+| Tier 1 only (`pg_cpjit.tier2=off`) | 41,537 ± 2,249 | 141,247 ± 762 | 217,161 ± 2,018 | 262,259 ± 819 |
+| Tier 1+2 (`pg_cpjit.tier2=on`) | 40,370 ± 801 | 135,291 ± 1,917 | 206,565 ± 967 | 252,205 ± 759 |
+| Tier 3, SIMD 0 | 39,825 ± 934 | 134,827 ± 223 | 207,056 ± 937 | 251,159 ± 1,118 |
+| Tier 3, SIMD 4 | 39,320 ± 1,349 | 136,316 ± 1,979 | 205,323 ± 3,088 | 251,410 ± 548 |
+| Tier 3, SIMD 8 | 38,616 ± 1,774 | 133,849 ± 2,283 | 207,441 ± 2,056 | 251,733 ± 959 |
+
+### Aggregate scan (`SELECT count(*), sum(abalance) FROM pgbench_accounts WHERE abalance > -100000`)
+
+| Config | 1 client | 4 clients | 8 clients | 16 clients |
+|---|---:|---:|---:|---:|
+| Baseline (`jit=off`) | 180.8 ± 1.7 | 515.7 ± 1.5 | 958.0 ± 2.7 | 1,531.0 ± 27.3 |
+| Tier 1 only (`pg_cpjit.tier2=off`) | 80.1 ± 0.6 | 258.3 ± 2.1 | 345.6 ± 0.8 | 419.9 ± 0.7 |
+| **Tier 1+2 (`pg_cpjit.tier2=on`)** | **95.3 ± 0.1** | **311.3 ± 0.2** | **440.2 ± 1.3** | **559.9 ± 2.8** |
+| Tier 3, SIMD 0 | 177.4 ± 0.9 | 510.7 ± 1.5 | 950.4 ± 0.4 | 1,510.1 ± 9.4 |
+| Tier 3, SIMD 4 | 180.1 ± 1.9 | 513.2 ± 2.1 | 955.3 ± 1.5 | 1,523.0 ± 11.2 |
+| Tier 3, SIMD 8 | 181.1 ± 0.6 | 518.2 ± 0.9 | 958.2 ± 1.9 | 1,533.3 ± 14.5 |
+
+### Observations
+- Tier 2 is a **+19% to +33%** TPS gain over Tier 1 on the aggregate workload across 1–16 clients.
+- Tier 3 SIMD 8 is at parity with the interpreter on the simple predicate and slightly ahead at 16 clients; forcing SIMD 0/4 stays within noise for this workload.
+- With `jit_above_cost = 0`, **every** query is compiled. On tiny OLTP and single-aggregate expressions the compile cost plus copy-and-patch dispatch exceeds the interpreted per-row cost, so both JIT tiers trail the baseline. The win requires expressions heavy enough to amortize compilation (see §2) or a path that reuses compiled code across executions.
+
+---
+
+## 4. Reading the Numbers Honestly
 
 - **Single-core vs. 4-worker parallel**: Against 1-core PostgreSQL, Tier 3 Page-Batch NEON reaches **6.18×–12.17×**. Against a 4-worker parallel PostgreSQL scan, single-core Tier 3 is still **2.23×–3.82×** faster because it amortizes page locking/visibility (`PageIsAllVisible`), uses 4-wide/2-wide NEON SIMD, and avoids `TupleHashTable` per-row overhead.
 - **OLTP noise floor**: On `pgbench -S`, the `-2.1%` mean delta sits inside the `±3.4%–5.1%` round-to-round standard deviation. Non-aggregate OLTP queries exit `cpjit_upper_paths_hook` immediately (`!hasAggs && groupClause == NIL`) and skip Tier 2 when `steps_len <= 4`, keeping compilation at `2–3 µs`.
 - **Head-to-head `llvmjit`**: Homebrew PostgreSQL 18.7 on macOS does not build `llvmjit`; run `docker build -t pg_cpjit . && docker run --rm pg_cpjit` to execute the built-in `run_llvm_crossover()` benchmark (`100 → 10K → 100K → 1M` rows) on Linux `postgres:18`.
+- **Compile amortization**: PostgreSQL 18 builds a fresh `ExprState` on every executor start, so even a prepared statement recompiles on each `EXECUTE` (verified: 11 JIT functions per execution). With `jit_above_cost = 0` that cost is paid every time, which is why short queries lose. Winning on short queries requires either a provider-side compiled-code cache keyed by the expression/plan signature (future work), or leaving `jit_above_cost` at its default so trivial queries are never compiled in the first place.
