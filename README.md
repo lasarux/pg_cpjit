@@ -85,6 +85,7 @@ Query time (per ExprState, ~1–5 µs):
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Deep dive into the PostgreSQL `jit_provider` ABI, two-pass patching, W^X slab recycling, `ereport` unwinding, and Tier 2 dataflow design.
 - [`docs/STENCILS.md`](docs/STENCILS.md) — Stencil inventory (83 stencils), sentinel hole barrier, extraction integrity checks, and guide to adding new stencils.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — Benchmark setup, full PostgreSQL 18.7 numbers, and honest ceiling analysis.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Tier 1/2 summary and Tier 3 Page-Batch `CustomScan` + NEON SIMD roadmap.
 
 ---
 
